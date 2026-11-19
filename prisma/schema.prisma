@@ -1,0 +1,278 @@
+// MoolaVue Bank. Auth tables are the ones Better Auth generates
+// (`user`, `session`, `account`, `verification`). Bank tables are separate:
+// a login is not a person, and a person is not an account.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id               String            @id
+  name             String
+  email            String
+  emailVerified    Boolean           @default(false)
+  image            String?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  sessions         Session[]
+  accounts         Account[]
+  person           Person?
+  staffAssignment  StaffAssignment?
+  transactions     Transaction[]
+
+  @@unique([email])
+  @@map("user")
+}
+
+model Session {
+  id        String   @id
+  expiresAt DateTime
+  token     String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  ipAddress String?
+  userAgent String?
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([token])
+  @@index([userId])
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id
+  accountId             String
+  providerId            String
+  userId                String
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([userId])
+  @@map("account")
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+  @@map("verification")
+}
+
+model Bank {
+  id            String   @id @default(cuid())
+  name          String
+  routingNumber String   @unique
+  branches      Branch[]
+}
+
+model Branch {
+  id             String             @id @default(cuid())
+  bankId         String
+  bank           Bank               @relation(fields: [bankId], references: [id])
+  name           String
+  code           String             @unique
+  phone          String
+  line1          String
+  line2          String?
+  city           String
+  state          String
+  postalCode     String
+  accounts       BankAccount[]
+  staff          StaffAssignment[]
+  transactions   Transaction[]
+}
+
+model Person {
+  id            String              @id @default(cuid())
+  userId        String?             @unique
+  user          User?               @relation(fields: [userId], references: [id])
+  firstName     String
+  middleName    String?
+  lastName      String
+  dateOfBirth   DateTime            @db.Date
+  taxIdLast4    String
+  email         String?
+  phone         String?
+  addresses     Address[]
+  ownerships    AccountOwner[]
+  households    HouseholdMember[]
+  createdAt     DateTime            @default(now())
+}
+
+model Address {
+  id         String      @id @default(cuid())
+  personId   String
+  person     Person      @relation(fields: [personId], references: [id], onDelete: Cascade)
+  kind       AddressKind
+  line1      String
+  line2      String?
+  city       String
+  state      String
+  postalCode String
+  isPrimary  Boolean     @default(false)
+
+  @@index([personId])
+}
+
+model Household {
+  id      String             @id @default(cuid())
+  name    String
+  members HouseholdMember[]
+}
+
+model HouseholdMember {
+  householdId String
+  personId    String
+  role        HouseholdRole
+  household   Household     @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  person      Person        @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@id([householdId, personId])
+}
+
+model StaffAssignment {
+  id       String    @id @default(cuid())
+  userId   String    @unique
+  user     User      @relation(fields: [userId], references: [id])
+  branchId String
+  branch   Branch    @relation(fields: [branchId], references: [id])
+  role     StaffRole
+}
+
+model BankAccount {
+  id        String          @id @default(cuid())
+  branchId  String
+  branch    Branch          @relation(fields: [branchId], references: [id])
+  product   AccountProduct
+  number    String          @unique
+  nickname  String?
+  status    AccountStatus   @default(OPEN)
+  openedAt  DateTime        @default(now())
+  owners    AccountOwner[]
+  buckets   Bucket[]
+  entries   LedgerEntry[]
+
+  @@index([branchId])
+  @@map("bank_account")
+}
+
+model AccountOwner {
+  accountId String
+  personId  String
+  role      OwnershipRole
+  account   BankAccount   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  person    Person        @relation(fields: [personId], references: [id])
+
+  @@id([accountId, personId])
+  @@index([personId])
+}
+
+model Bucket {
+  id        String        @id @default(cuid())
+  accountId String
+  account   BankAccount   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  name      String
+  entries   LedgerEntry[]
+
+  @@unique([accountId, name])
+}
+
+model Transaction {
+  id              String        @id @default(cuid())
+  branchId        String
+  branch          Branch        @relation(fields: [branchId], references: [id])
+  kind            TxKind
+  memo            String
+  idempotencyKey  String        @unique
+  createdByUserId String
+  createdBy       User          @relation(fields: [createdByUserId], references: [id])
+  postedAt        DateTime      @default(now())
+  entries         LedgerEntry[]
+
+  @@index([postedAt])
+}
+
+model LedgerEntry {
+  id            String      @id @default(cuid())
+  transactionId String
+  transaction   Transaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  accountId     String?
+  account       BankAccount? @relation(fields: [accountId], references: [id])
+  bucketId      String?
+  bucket        Bucket?     @relation(fields: [bucketId], references: [id])
+  glCode        String?
+  side          EntrySide
+  amountCents   BigInt
+
+  @@index([accountId])
+  @@index([bucketId])
+  @@index([transactionId])
+}
+
+enum AddressKind {
+  RESIDENTIAL
+  MAILING
+}
+
+enum HouseholdRole {
+  PRIMARY
+  SPOUSE
+  CHILD
+  OTHER
+}
+
+enum StaffRole {
+  TELLER
+  BRANCH_MANAGER
+  BANK_ADMIN
+}
+
+enum AccountProduct {
+  CHECKING
+  SAVINGS
+}
+
+enum AccountStatus {
+  OPEN
+  FROZEN
+  CLOSED
+}
+
+enum OwnershipRole {
+  PRIMARY
+  JOINT
+  CUSTODIAN
+  MINOR
+}
+
+enum TxKind {
+  DEPOSIT
+  WITHDRAWAL
+  TRANSFER
+  OPENING
+  BUCKET_MOVE
+}
+
+enum EntrySide {
+  DEBIT
+  CREDIT
+}

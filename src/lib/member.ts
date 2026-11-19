@@ -1,0 +1,244 @@
+import { markSafeError } from "@solidjs/web";
+import { formAction, query } from "@solidjs/router";
+
+import { formatDay, formatStamp } from "../domain/format";
+import { productLabel, roleLabel, householdRoleLabel, txKindLabel } from "../domain/labels";
+import { accountsForPerson, assertCanDebit, canDebit, requirePerson } from "../server/access";
+import { readAmount, readIdempotencyKey, readMailingAddress, readMemo } from "../server/forms";
+import { balancesFor, postTransaction } from "../server/ledger";
+import { prisma } from "../server/prisma";
+
+export const getHome = query(async () => {
+  "use server";
+  const viewer = await requirePerson();
+  const [accounts, membership] = await Promise.all([
+    accountsForPerson(viewer.person.id),
+    prisma.householdMember.findFirst({
+      where: { personId: viewer.person.id },
+      include: {
+        household: {
+          include: {
+            members: {
+              include: { person: { select: { id: true, firstName: true, lastName: true } } },
+              orderBy: { role: "asc" },
+            },
+          },
+        },
+      },
+    }),
+  ]);
+  const balances = await balancesFor(accounts.map((account) => account.id));
+  return {
+    person: viewer.person,
+    household: membership
+      ? {
+          name: membership.household.name,
+          members: membership.household.members.map((member) => ({
+            id: member.person.id,
+            name: `${member.person.firstName} ${member.person.lastName}`,
+            role: householdRoleLabel(member.role),
+          })),
+        }
+      : null,
+    accounts: accounts.map((account) => {
+      const owner = account.owners.find((item) => item.personId === viewer.person.id);
+      const money = balances.get(account.id) ?? { balance: 0n, available: 0n };
+      return {
+        id: account.id,
+        number: account.number,
+        nickname: account.nickname,
+        product: productLabel(account.product),
+        role: owner ? roleLabel(owner.role) : "",
+        canMove: owner ? canDebit(owner.role) : false,
+        balance: money.balance.toString(),
+        available: money.available.toString(),
+        branchName: account.branch.name,
+      };
+    }),
+  };
+}, "home");
+
+export const getAccount = query(async (accountId: string) => {
+  "use server";
+  const viewer = await requirePerson();
+  const accounts = await accountsForPerson(viewer.person.id);
+  const account = accounts.find((item) => item.id === accountId);
+  if (!account) throw markSafeError(new Error("That account is not on your profile."));
+  const owner = account.owners.find((item) => item.personId === viewer.person.id);
+  const balances = await balancesFor(accounts.map((item) => item.id));
+  const money = balances.get(account.id) ?? { balance: 0n, available: 0n };
+  const bucketEntries = await prisma.ledgerEntry.findMany({
+    where: { bucketId: { in: account.buckets.map((bucket) => bucket.id) } },
+    select: { bucketId: true, side: true, amountCents: true },
+  });
+  const entries = await prisma.ledgerEntry.findMany({
+    where: { accountId: account.id },
+    include: { transaction: true },
+    orderBy: { transaction: { postedAt: "desc" } },
+    take: 20,
+  });
+  return {
+    id: account.id,
+    number: account.number,
+    nickname: account.nickname,
+    product: account.product,
+    productLabel: productLabel(account.product),
+    status: account.status,
+    role: owner ? roleLabel(owner.role) : "",
+    canMove: owner ? canDebit(owner.role) : false,
+    balance: money.balance.toString(),
+    available: money.available.toString(),
+    branchName: account.branch.name,
+    owners: account.owners.map((item) => ({
+      id: item.person.id,
+      name: `${item.person.firstName} ${item.person.lastName}`,
+      role: roleLabel(item.role),
+    })),
+    buckets: account.buckets.map((bucket) => {
+      const held = bucketEntries
+        .filter((entry) => entry.bucketId === bucket.id)
+        .reduce(
+          (sum, entry) => sum + (entry.side === "CREDIT" ? entry.amountCents : -entry.amountCents),
+          0n,
+        );
+      return { id: bucket.id, name: bucket.name, balance: held.toString() };
+    }),
+    entries: entries.map((entry) => ({
+      id: entry.id,
+      when: formatStamp(entry.transaction.postedAt),
+      kind: txKindLabel(entry.transaction.kind),
+      memo: entry.transaction.memo,
+      direction: entry.side === "CREDIT" ? "in" : "out",
+      amount: entry.amountCents.toString(),
+    })),
+    targets: accounts
+      .filter((item) => item.id !== account.id && item.status === "OPEN")
+      .map((item) => ({
+        id: item.id,
+        label: `${item.nickname ?? productLabel(item.product)} · ${item.number}`,
+      })),
+  };
+}, "account");
+
+export const getProfile = query(async () => {
+  "use server";
+  const viewer = await requirePerson();
+  const person = await prisma.person.findUniqueOrThrow({
+    where: { id: viewer.person.id },
+    include: { addresses: { orderBy: { kind: "asc" } } },
+  });
+  const mailing = person.addresses.find((address) => address.kind === "MAILING");
+  return {
+    name: `${person.firstName} ${person.lastName}`,
+    email: person.email,
+    phone: person.phone,
+    dateOfBirth: formatDay(person.dateOfBirth),
+    taxIdLast4: person.taxIdLast4,
+    addresses: person.addresses.map((address) => ({
+      id: address.id,
+      kind: address.kind === "RESIDENTIAL" ? "Residential" : "Mailing",
+      lines: [address.line1, address.line2, `${address.city}, ${address.state} ${address.postalCode}`].filter(
+        (line): line is string => !!line,
+      ),
+    })),
+    mailing: mailing
+      ? {
+          line1: mailing.line1,
+          line2: mailing.line2 ?? "",
+          city: mailing.city,
+          state: mailing.state,
+          postalCode: mailing.postalCode,
+        }
+      : { line1: "", line2: "", city: "", state: "", postalCode: "" },
+  };
+}, "profile");
+
+export const updateMailingAddress = formAction(async (form: FormData) => {
+  "use server";
+  const viewer = await requirePerson();
+  const address = readMailingAddress(form);
+  const existing = await prisma.address.findFirst({
+    where: { personId: viewer.person.id, kind: "MAILING" },
+  });
+  if (existing) {
+    await prisma.address.update({
+      where: { id: existing.id },
+      data: { ...address, line2: address.line2 || null, isPrimary: false },
+    });
+  } else {
+    await prisma.address.create({
+      data: {
+        personId: viewer.person.id,
+        kind: "MAILING",
+        ...address,
+        line2: address.line2 || null,
+        isPrimary: false,
+      },
+    });
+  }
+});
+
+export const transferFunds = formAction(async (fromAccountId: string, form: FormData) => {
+  "use server";
+  const viewer = await requirePerson();
+  const toAccountId = String(form.get("toAccountId") ?? "");
+  if (!toAccountId || toAccountId === fromAccountId) {
+    throw markSafeError(new Error("Choose a different account to receive the transfer."));
+  }
+  await assertCanDebit(viewer.person.id, fromAccountId);
+  const destination = await prisma.accountOwner.findUnique({
+    where: { accountId_personId: { accountId: toAccountId, personId: viewer.person.id } },
+  });
+  if (!destination) {
+    throw markSafeError(new Error("You can only transfer to an account you can see."));
+  }
+  const source = await prisma.bankAccount.findUnique({ where: { id: fromAccountId } });
+  if (!source) throw markSafeError(new Error("That account is not on your profile."));
+  await postTransaction({
+    branchId: source.branchId,
+    kind: "TRANSFER",
+    memo: readMemo(form.get("memo")),
+    idempotencyKey: readIdempotencyKey(form.get("idempotencyKey")),
+    createdByUserId: viewer.userId,
+    legs: [
+      { accountId: fromAccountId, side: "DEBIT", amountCents: readAmount(form.get("amount")) },
+      { accountId: toAccountId, side: "CREDIT", amountCents: readAmount(form.get("amount")) },
+    ],
+  });
+});
+
+export const moveBucket = formAction(async (accountId: string, form: FormData) => {
+  "use server";
+  const viewer = await requirePerson();
+  await assertCanDebit(viewer.person.id, accountId);
+  const account = await prisma.bankAccount.findUnique({ where: { id: accountId } });
+  if (!account || account.product !== "SAVINGS") {
+    throw markSafeError(new Error("Buckets belong on savings accounts."));
+  }
+  const fromBucketId = String(form.get("fromBucketId") ?? "");
+  const toBucketId = String(form.get("toBucketId") ?? "");
+  if (!fromBucketId || fromBucketId === toBucketId) {
+    throw markSafeError(new Error("Choose two different places to move money."));
+  }
+  const amount = readAmount(form.get("amount"));
+  const buckets = await prisma.bucket.findMany({ where: { accountId } });
+  const known = new Set(buckets.map((bucket) => bucket.id));
+  for (const id of [fromBucketId, toBucketId]) {
+    if (id !== "available" && !known.has(id)) {
+      throw markSafeError(new Error("That bucket is not on this account."));
+    }
+  }
+  const from = fromBucketId === "available" ? {} : { bucketId: fromBucketId };
+  const to = toBucketId === "available" ? {} : { bucketId: toBucketId };
+  await postTransaction({
+    branchId: account.branchId,
+    kind: "BUCKET_MOVE",
+    memo: readMemo(form.get("memo")),
+    idempotencyKey: readIdempotencyKey(form.get("idempotencyKey")),
+    createdByUserId: viewer.userId,
+    legs: [
+      { accountId, side: "DEBIT", amountCents: amount, ...from },
+      { accountId, side: "CREDIT", amountCents: amount, ...to },
+    ],
+  });
+});
