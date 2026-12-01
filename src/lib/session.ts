@@ -2,7 +2,7 @@ import { redirect, markSafeError } from "@solidjs/web";
 import { formAction, query } from "@solidjs/router";
 
 import { loadViewer } from "../server/access";
-import { auth } from "../server/auth";
+import { auth, LOGIN_DISABLED_MESSAGE } from "../server/auth";
 import { applySetCookies, requestEvent } from "../server/http";
 
 export const getViewer = query(async () => {
@@ -52,6 +52,7 @@ export const signIn = formAction(async (form: FormData) => {
     throw markSafeError(new Error("Those credentials were not recognized."));
   }
   applySetCookies(response);
+  if (response.status === 403) throw markSafeError(new Error(LOGIN_DISABLED_MESSAGE));
   if (!response.ok) {
     throw markSafeError(new Error("Those credentials were not recognized."));
   }

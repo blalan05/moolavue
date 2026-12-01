@@ -1,5 +1,5 @@
 import { useSubmissions, type FormAction } from "@solidjs/router";
-import { createSignal, createUniqueId, Show, createMemo, type ParentProps } from "solid-js";
+import { createEffect, createSignal, createUniqueId, Show, createMemo, type ParentProps } from "solid-js";
 
 type AnyAction = FormAction<any, any, any> & { base: string };
 
@@ -7,14 +7,25 @@ export function BankForm(
   props: ParentProps<{
     action: FormAction<any, any, any>;
     submitLabel: string;
+    onDone?: (result: any) => void;
   }>,
 ) {
   const [key, setKey] = createSignal(`moola-${createUniqueId()}`);
+  let form!: HTMLFormElement;
   const submissions = useSubmissions({
     get base() {
       return (props.action as AnyAction).base;
     },
   } as AnyAction);
+  createEffect(
+    () => submissions.at(-1)?.result,
+    (result) => {
+      if (!result || !props.onDone) return;
+      form.reset();
+      setKey(crypto.randomUUID());
+      props.onDone(result);
+    },
+  );
   const message = createMemo(() => {
     const current = submissions.at(-1);
     const error = current?.error;
@@ -24,6 +35,7 @@ export function BankForm(
 
   return (
     <form
+      ref={(el) => (form = el)}
       action={props.action as unknown as FormAction<[FormData], void>}
       method="post"
       onSubmit={() => queueMicrotask(() => setKey(crypto.randomUUID()))}

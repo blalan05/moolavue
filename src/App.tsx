@@ -2,6 +2,7 @@ import { Title } from "@solidjs/meta";
 import { Errored, Loading, Show, createMemo, type ParentProps } from "solid-js";
 import { env } from "virtual:solid-env/client";
 
+import { canViewReports } from "./domain/labels";
 import { getViewer, signOut } from "./lib/session";
 import { paths, Router } from "./router";
 import "./App.css";
@@ -45,6 +46,9 @@ function Shell(props: ParentProps) {
           </Show>
           <Show when={viewer()?.staff}>
             <a href="/staff">Staff desk</a>
+          </Show>
+          <Show when={canViewReports(viewer()?.staff?.role)}>
+            <a href="/staff/reports">Reports</a>
           </Show>
           <Show when={viewer()} fallback={<a href="/sign-in">Sign in</a>}>
             {(current) => (

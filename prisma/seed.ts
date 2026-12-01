@@ -4,6 +4,7 @@ import { betterAuth } from "better-auth";
 import { prismaAdapter } from "better-auth/adapters/prisma";
 
 import { assertBalanced, type Leg } from "../src/domain/ledger";
+import { normalizeAnswer } from "../src/domain/verification";
 import { PrismaClient } from "../src/generated/prisma/client";
 
 const PASSWORD = "MoolaVue-learn-1";
@@ -27,14 +28,44 @@ const logins = [
   { email: "jordan@moolavue.test", name: "Jordan Harper" },
   { email: "riley@moolavue.test", name: "Riley Harper" },
   { email: "avery@moolavue.test", name: "Avery Chen" },
+  { email: "morgan@moolavue.test", name: "Morgan Ellis" },
+  { email: "casey@moolavue.test", name: "Casey Brooks" },
 ] as const;
 
+async function seedVerification(personId: string, pin: string, answers: [questionId: string, answer: string][]) {
+  const { password } = await seedAuth.$context;
+  await prisma.person.update({ where: { id: personId }, data: { verificationPinHash: await password.hash(pin) } });
+  for (const [questionId, answer] of answers) {
+    await prisma.securityAnswer.create({
+      data: { personId, questionId, answerHash: await password.hash(normalizeAnswer(answer)) },
+    });
+  }
+}
+
+const BAKERY_DOCUMENTS = [
+  "articles-organization",
+  "operating-agreement",
+  "dba-certificate",
+  "ein-letter",
+  "ownership-certification",
+];
+const CLUB_DOCUMENTS = [
+  "articles-incorporation",
+  "bylaws",
+  "signer-resolution",
+  "determination-letter",
+  "ein-letter",
+  "ownership-certification",
+];
+
 async function main() {
+  await prisma.paymentRequest.deleteMany();
   await prisma.ledgerEntry.deleteMany();
   await prisma.transaction.deleteMany();
   await prisma.bucket.deleteMany();
   await prisma.accountOwner.deleteMany();
   await prisma.bankAccount.deleteMany();
+  await prisma.organization.deleteMany();
   await prisma.householdMember.deleteMany();
   await prisma.household.deleteMany();
   await prisma.address.deleteMany();
@@ -70,6 +101,21 @@ async function main() {
     },
   });
 
+  const monroe = await prisma.branch.upsert({
+    where: { code: "1002" },
+    update: { name: "Monroe Street", bankId: bank.id },
+    create: {
+      bankId: bank.id,
+      name: "Monroe Street",
+      code: "1002",
+      phone: "608-555-0177",
+      line1: "2400 Monroe Street",
+      city: "Madison",
+      state: "WI",
+      postalCode: "53711",
+    },
+  });
+
   const jordan = await prisma.person.create({
     data: {
       userId: users.get("jordan@moolavue.test"),
@@ -81,6 +127,10 @@ async function main() {
       phone: "608-555-0101",
     },
   });
+  await seedVerification(jordan.id, "2468", [
+    ["first-pet", "Biscuit"],
+    ["birth-city", "Eau Claire"],
+  ]);
   const riley = await prisma.person.create({
     data: {
       userId: users.get("riley@moolavue.test"),
@@ -136,6 +186,21 @@ async function main() {
       role: "TELLER",
     },
   });
+  // The president's assignment names a home branch; the role reads every branch.
+  await prisma.staffAssignment.create({
+    data: {
+      userId: users.get("morgan@moolavue.test")!,
+      branchId: branch.id,
+      role: "BANK_ADMIN",
+    },
+  });
+  await prisma.staffAssignment.create({
+    data: {
+      userId: users.get("casey@moolavue.test")!,
+      branchId: monroe.id,
+      role: "BRANCH_MANAGER",
+    },
+  });
 
   const checking = await prisma.bankAccount.create({
     data: {
@@ -179,7 +244,18 @@ async function main() {
     },
   });
 
+  const rileySavings = await prisma.bankAccount.create({
+    data: {
+      branchId: monroe.id,
+      product: "SAVINGS",
+      number: "1002-10000004",
+      nickname: "Riley savings",
+      owners: { create: { personId: riley.id, role: "PRIMARY" } },
+    },
+  });
+
   const averyId = users.get("avery@moolavue.test")!;
+  const caseyId = users.get("casey@moolavue.test")!;
   const jordanId = users.get("jordan@moolavue.test")!;
   const emergency = savings.buckets.find((bucket) => bucket.name === "Emergency")!;
   const vacation = savings.buckets.find((bucket) => bucket.name === "Vacation")!;
@@ -212,14 +288,94 @@ async function main() {
     { accountId: checking.id, side: "DEBIT", amountCents: 20000n },
     { accountId: savings.id, side: "CREDIT", amountCents: 20000n },
   ]);
+  await post(monroe.id, caseyId, "OPENING", "seed-open-riley", "Opening deposit", [
+    { glCode: "VAULT", side: "DEBIT", amountCents: 150000n },
+    { accountId: rileySavings.id, side: "CREDIT", amountCents: 150000n },
+  ]);
+  await post(monroe.id, caseyId, "DEPOSIT", "seed-riley-cash", "Cash deposit", [
+    { glCode: "VAULT", side: "DEBIT", amountCents: 32500n },
+    { accountId: rileySavings.id, side: "CREDIT", amountCents: 32500n },
+  ]);
+
+  await seedOrganizations({ branchId: branch.id, staffUserId: averyId, jordanId: jordan.id, rileyId: riley.id });
 
   console.log("Seeded MoolaVue Bank. Password for every login: " + PASSWORD);
+}
+
+// A bakery LLC the Harpers own, and a youth soccer club where Riley is
+// treasurer. Both have their paperwork done and a second-signer limit.
+async function seedOrganizations(ids: { branchId: string; staffUserId: string; jordanId: string; rileyId: string }) {
+  const address = { line1: "410 Atwood Avenue", city: "Madison", state: "WI", postalCode: "53704" };
+  const bakery = await prisma.organization.create({
+    data: {
+      legalName: "Harper Bakery LLC",
+      dbaName: "Lakeland Bakery",
+      entityType: "LLC",
+      einLast4: "4455",
+      formationState: "WI",
+      phone: "608-555-0190",
+      ...address,
+      dualApprovalCents: 500000n,
+      members: {
+        create: [
+          { personId: ids.jordanId, title: "Managing member", isSigner: true, isController: true, ownershipPercent: 60 },
+          { personId: ids.rileyId, title: "Member", isSigner: true, ownershipPercent: 40 },
+        ],
+      },
+      documents: { create: BAKERY_DOCUMENTS.map((kind) => ({ kind, receivedByUserId: ids.staffUserId })) },
+    },
+  });
+  const club = await prisma.organization.create({
+    data: {
+      legalName: "Eau Claire Youth Soccer Club",
+      entityType: "NONPROFIT_501C3",
+      einLast4: "7788",
+      formationState: "WI",
+      email: "treasurer@ecysc.test",
+      line1: "2 Soccer Park Drive",
+      city: "Eau Claire",
+      state: "WI",
+      postalCode: "54701",
+      dualApprovalCents: 100000n,
+      members: {
+        create: [
+          { personId: ids.rileyId, title: "Treasurer", isSigner: true, isController: true },
+          { personId: ids.jordanId, title: "Board president", isSigner: true },
+        ],
+      },
+      documents: { create: CLUB_DOCUMENTS.map((kind) => ({ kind, receivedByUserId: ids.staffUserId })) },
+    },
+  });
+
+  const signers = (organizationId: string) => ({
+    organizationId,
+    owners: {
+      create: [
+        { personId: ids.jordanId, role: "SIGNER" as const },
+        { personId: ids.rileyId, role: "SIGNER" as const },
+      ],
+    },
+  });
+  const openings: [string, string, "CHECKING" | "SAVINGS", string, bigint][] = [
+    [bakery.id, "1001-20000001", "CHECKING", "Bakery operating", 1250000n],
+    [bakery.id, "1001-20000002", "SAVINGS", "Bakery reserve", 2000000n],
+    [club.id, "1001-20000003", "CHECKING", "Club checking", 320000n],
+  ];
+  for (const [organizationId, number, product, nickname, cents] of openings) {
+    const account = await prisma.bankAccount.create({
+      data: { branchId: ids.branchId, product, number, nickname, ...signers(organizationId) },
+    });
+    await post(ids.branchId, ids.staffUserId, "OPENING", `seed-open-${number}`, "Opening deposit", [
+      { glCode: "VAULT", side: "DEBIT", amountCents: cents },
+      { accountId: account.id, side: "CREDIT", amountCents: cents },
+    ]);
+  }
 }
 
 async function post(
   branchId: string,
   createdByUserId: string,
-  kind: "OPENING" | "BUCKET_MOVE" | "WITHDRAWAL" | "TRANSFER",
+  kind: "OPENING" | "BUCKET_MOVE" | "DEPOSIT" | "WITHDRAWAL" | "TRANSFER",
   idempotencyKey: string,
   memo: string,
   legs: Leg[],

@@ -1,0 +1,26 @@
+# Bun is the package manager and the runtime. `run.bun` makes `bun run`
+# execute package binaries with Bun, including CLIs whose shebang says node.
+[run]
+bun = true
+
+[install]
+# legacy-peer-deps equivalent. better-auth optionally peers on solid-js ^1
+# (and react, next, svelte, and others). This app depends on solid-js 2 and
+# does not use those clients. Leave peers uninstalled.
+peer = false
+
+# The Solid packages release in lockstep and this app tracks them closely.
+# Exempt the family from any minimumReleaseAge policy (project or global) so
+# a fresh Solid release still installs. Temporary for the Solid 2.0
+# prerelease cycle; drop the list once Solid 2.0 is stable and a caret range
+# nearly always contains an age-satisfying release.
+minimumReleaseAgeExcludes = [
+  "solid-js",
+  "@solidjs/diagnostics",
+  "@solidjs/meta",
+  "@solidjs/router",
+  "@solidjs/testing-library",
+  "@solidjs/vite-plugin",
+  "@solidjs/web",
+  "filesystem-routing",
+]

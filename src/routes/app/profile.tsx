@@ -1,17 +1,30 @@
 import { Title } from "@solidjs/meta";
 import type { RouteDefinition } from "@solidjs/router";
-import { For, createMemo } from "solid-js";
+import { For, Show, createMemo, createSignal } from "solid-js";
 
-import { ActionError } from "../../components/BankForm";
+import { ActionError, BankForm } from "../../components/BankForm";
+import { SecurityQuestionFields } from "../../components/SecurityQuestionFields";
 import { US_STATES } from "../../domain/address";
-import { getProfile, updateMailingAddress } from "../../lib/member";
+import {
+  changePassword,
+  getProfile,
+  getSecurity,
+  setMemberAnswers,
+  setMemberPin,
+  updateMailingAddress,
+} from "../../lib/member";
 
 export const route = {
-  preload: () => void getProfile(),
+  preload: () => {
+    void getProfile();
+    void getSecurity();
+  },
 } satisfies RouteDefinition;
 
 export default function Profile() {
   const profile = createMemo(() => getProfile());
+  const security = createMemo(() => getSecurity());
+  const [saved, setSaved] = createSignal("");
 
   return (
     <main class="wrap">
@@ -80,6 +93,79 @@ export default function Profile() {
         <ActionError action={updateMailingAddress} />
         <button type="submit">Save mailing address</button>
       </form>
+
+      <h2>Sign-in and verification</h2>
+      <p class="muted">
+        When you call or visit, staff may ask for your PIN or one of your security answers before making changes. Staff
+        never see them; they only learn whether what you say matches.
+      </p>
+      <Show when={saved()}>
+        <p class="notice" role="status">
+          {saved()}
+        </p>
+      </Show>
+
+      <section class="card stack">
+        <h3>Password</h3>
+        <BankForm action={changePassword} submitLabel="Change password" onDone={() => setSaved("Password changed.")}>
+          <CurrentPassword />
+          <div class="row">
+            <label>
+              New password
+              <input name="newPassword" type="password" autocomplete="new-password" minlength={10} required />
+            </label>
+            <label>
+              New password again
+              <input name="confirmPassword" type="password" autocomplete="new-password" minlength={10} required />
+            </label>
+          </div>
+        </BankForm>
+      </section>
+
+      <section class="card stack">
+        <h3>Verification PIN</h3>
+        <p class="muted">{security().hasPin ? "A PIN is set. Saving replaces it." : "No PIN yet."}</p>
+        <BankForm
+          action={setMemberPin}
+          submitLabel={security().hasPin ? "Change PIN" : "Set PIN"}
+          onDone={() => setSaved("PIN saved.")}
+        >
+          <div class="row">
+            <label>
+              PIN, 4 to 6 digits
+              <input name="pin" type="password" inputmode="numeric" pattern="\d{4,6}" autocomplete="off" required />
+            </label>
+            <label>
+              PIN again
+              <input name="confirmPin" type="password" inputmode="numeric" pattern="\d{4,6}" autocomplete="off" required />
+            </label>
+          </div>
+          <CurrentPassword />
+        </BankForm>
+      </section>
+
+      <section class="card stack">
+        <h3>Security questions</h3>
+        <p class="muted">
+          {security().questionIds.length > 0
+            ? `${security().questionIds.length} answers on file. Saving replaces all of them.`
+            : "No answers yet. Answer at least two."}{" "}
+          Capital letters, spaces, and punctuation do not matter.
+        </p>
+        <BankForm action={setMemberAnswers} submitLabel="Save answers" onDone={() => setSaved("Security answers saved.")}>
+          <SecurityQuestionFields current={security().questionIds} />
+          <CurrentPassword />
+        </BankForm>
+      </section>
     </main>
+  );
+}
+
+function CurrentPassword() {
+  return (
+    <label>
+      Current password
+      <input name="currentPassword" type="password" autocomplete="current-password" required />
+    </label>
   );
 }

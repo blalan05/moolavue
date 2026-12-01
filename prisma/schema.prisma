@@ -12,18 +12,22 @@ datasource db {
 }
 
 model User {
-  id               String            @id
-  name             String
-  email            String
-  emailVerified    Boolean           @default(false)
-  image            String?
-  createdAt        DateTime          @default(now())
-  updatedAt        DateTime          @updatedAt
-  sessions         Session[]
-  accounts         Account[]
-  person           Person?
-  staffAssignment  StaffAssignment?
-  transactions     Transaction[]
+  id                 String                 @id
+  name               String
+  email              String
+  emailVerified      Boolean                @default(false)
+  image              String?
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+  sessions           Session[]
+  accounts           Account[]
+  person             Person?
+  staffAssignment    StaffAssignment?
+  transactions       Transaction[]
+  verificationEvents VerificationEvent[]
+  documentsReceived  OrganizationDocument[]
+  paymentsEntered    PaymentRequest[]       @relation("RequestEnteredBy")
+  paymentsDecided    PaymentRequest[]       @relation("RequestDecidedBy")
 
   @@unique([email])
   @@map("user")
@@ -85,37 +89,187 @@ model Bank {
 }
 
 model Branch {
-  id             String             @id @default(cuid())
-  bankId         String
-  bank           Bank               @relation(fields: [bankId], references: [id])
-  name           String
-  code           String             @unique
-  phone          String
-  line1          String
-  line2          String?
-  city           String
-  state          String
-  postalCode     String
-  accounts       BankAccount[]
-  staff          StaffAssignment[]
-  transactions   Transaction[]
+  id           String            @id @default(cuid())
+  bankId       String
+  bank         Bank              @relation(fields: [bankId], references: [id])
+  name         String
+  code         String            @unique
+  phone        String
+  line1        String
+  line2        String?
+  city         String
+  state        String
+  postalCode   String
+  accounts     BankAccount[]
+  staff        StaffAssignment[]
+  transactions Transaction[]
 }
 
 model Person {
-  id            String              @id @default(cuid())
-  userId        String?             @unique
-  user          User?               @relation(fields: [userId], references: [id])
-  firstName     String
-  middleName    String?
-  lastName      String
-  dateOfBirth   DateTime            @db.Date
-  taxIdLast4    String
-  email         String?
-  phone         String?
-  addresses     Address[]
-  ownerships    AccountOwner[]
-  households    HouseholdMember[]
-  createdAt     DateTime            @default(now())
+  id                  String               @id @default(cuid())
+  userId              String?              @unique
+  user                User?                @relation(fields: [userId], references: [id])
+  firstName           String
+  middleName          String?
+  lastName            String
+  dateOfBirth         DateTime             @db.Date
+  taxIdLast4          String
+  email               String?
+  phone               String?
+  // Set by staff to turn off this member's online login; sign-in is refused
+  // while it is set.
+  loginDisabledAt     DateTime?
+  // Hashed like a password. Staff compare what a caller says; nobody reads it.
+  verificationPinHash String?
+  addresses           Address[]
+  ownerships          AccountOwner[]
+  households          HouseholdMember[]
+  createdAt           DateTime             @default(now())
+  securityAnswers     SecurityAnswer[]
+  verificationEvents  VerificationEvent[]
+  organizations       OrganizationMember[]
+  paymentsRequested   PaymentRequest[]     @relation("RequestedBy")
+  paymentsDecided     PaymentRequest[]     @relation("DecidedBy")
+}
+
+// A business, nonprofit, or club that holds accounts. People act for it as
+// members: owners, the controlling person, and signers.
+model Organization {
+  id                String                 @id @default(cuid())
+  legalName         String
+  dbaName           String?
+  entityType        OrganizationType
+  einLast4          String?
+  formationState    String?
+  email             String?
+  phone             String?
+  line1             String
+  line2             String?
+  city              String
+  state             String
+  postalCode        String
+  // Money leaving its accounts above this amount waits for a second signer.
+  // Null means one signer is enough.
+  dualApprovalCents BigInt?
+  createdAt         DateTime               @default(now())
+  members           OrganizationMember[]
+  documents         OrganizationDocument[]
+  accounts          BankAccount[]
+  paymentRequests   PaymentRequest[]
+}
+
+model OrganizationMember {
+  organizationId   String
+  personId         String
+  title            String?
+  isSigner         Boolean      @default(false)
+  isController     Boolean      @default(false)
+  // Whole percent owned; null for someone who owns none of it.
+  ownershipPercent Int?
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  person           Person       @relation(fields: [personId], references: [id])
+
+  @@id([organizationId, personId])
+  @@index([personId])
+}
+
+// A document from the account-opening checklist that staff have seen.
+model OrganizationDocument {
+  id               String       @id @default(cuid())
+  organizationId   String
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  kind             String
+  receivedAt       DateTime     @default(now())
+  receivedByUserId String
+  receivedBy       User         @relation(fields: [receivedByUserId], references: [id])
+
+  @@unique([organizationId, kind])
+}
+
+// A debit from an organization's account that needs a second signer.
+// Approving it posts the transaction.
+model PaymentRequest {
+  id              String               @id @default(cuid())
+  organizationId  String
+  organization    Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  kind            PaymentRequestKind
+  fromAccountId   String
+  fromAccount     BankAccount          @relation("RequestFrom", fields: [fromAccountId], references: [id])
+  toAccountId     String?
+  toAccount       BankAccount?         @relation("RequestTo", fields: [toAccountId], references: [id])
+  amountCents     BigInt
+  memo            String
+  status          PaymentRequestStatus @default(PENDING)
+  requestedById   String
+  requestedBy     Person               @relation("RequestedBy", fields: [requestedById], references: [id])
+  enteredByUserId String
+  enteredBy       User                 @relation("RequestEnteredBy", fields: [enteredByUserId], references: [id])
+  decidedById     String?
+  decidedBy       Person?              @relation("DecidedBy", fields: [decidedById], references: [id])
+  decidedByUserId String?
+  decidedByUser   User?                @relation("RequestDecidedBy", fields: [decidedByUserId], references: [id])
+  idempotencyKey  String               @unique
+  transactionId   String?              @unique
+  transaction     Transaction?         @relation(fields: [transactionId], references: [id])
+  createdAt       DateTime             @default(now())
+  decidedAt       DateTime?
+
+  @@index([organizationId, status])
+}
+
+enum OrganizationType {
+  SOLE_PROPRIETOR
+  LLC
+  CORPORATION
+  PARTNERSHIP
+  NONPROFIT_501C3
+  ASSOCIATION
+}
+
+enum PaymentRequestKind {
+  TRANSFER
+  WITHDRAWAL
+}
+
+enum PaymentRequestStatus {
+  PENDING
+  APPROVED
+  DECLINED
+  CANCELLED
+}
+
+model SecurityAnswer {
+  id         String   @id @default(cuid())
+  personId   String
+  person     Person   @relation(fields: [personId], references: [id], onDelete: Cascade)
+  questionId String
+  answerHash String
+  updatedAt  DateTime @updatedAt
+
+  @@unique([personId, questionId])
+}
+
+// Every verification attempt, kept as the audit trail. A success opens a
+// short window in which that staff member may take sensitive actions.
+model VerificationEvent {
+  id          String             @id @default(cuid())
+  personId    String
+  person      Person             @relation(fields: [personId], references: [id], onDelete: Cascade)
+  staffUserId String
+  staffUser   User               @relation(fields: [staffUserId], references: [id])
+  method      VerificationMethod
+  success     Boolean
+  detail      String?
+  createdAt   DateTime           @default(now())
+
+  @@index([personId, createdAt])
+}
+
+enum VerificationMethod {
+  PIN
+  QUESTION
+  PHOTO_ID
+  UNLOCK
 }
 
 model Address {
@@ -134,7 +288,7 @@ model Address {
 }
 
 model Household {
-  id      String             @id @default(cuid())
+  id      String            @id @default(cuid())
   name    String
   members HouseholdMember[]
 }
@@ -159,19 +313,26 @@ model StaffAssignment {
 }
 
 model BankAccount {
-  id        String          @id @default(cuid())
-  branchId  String
-  branch    Branch          @relation(fields: [branchId], references: [id])
-  product   AccountProduct
-  number    String          @unique
-  nickname  String?
-  status    AccountStatus   @default(OPEN)
-  openedAt  DateTime        @default(now())
-  owners    AccountOwner[]
-  buckets   Bucket[]
-  entries   LedgerEntry[]
+  id             String           @id @default(cuid())
+  branchId       String
+  branch         Branch           @relation(fields: [branchId], references: [id])
+  product        AccountProduct
+  number         String           @unique
+  nickname       String?
+  status         AccountStatus    @default(OPEN)
+  openedAt       DateTime         @default(now())
+  // Set for an organization's account. Its signers are also listed as
+  // SIGNER owners, kept in step with the organization's members.
+  organizationId String?
+  organization   Organization?    @relation(fields: [organizationId], references: [id])
+  owners         AccountOwner[]
+  buckets        Bucket[]
+  entries        LedgerEntry[]
+  requestsFrom   PaymentRequest[] @relation("RequestFrom")
+  requestsTo     PaymentRequest[] @relation("RequestTo")
 
   @@index([branchId])
+  @@index([organizationId])
   @@map("bank_account")
 }
 
@@ -197,28 +358,29 @@ model Bucket {
 }
 
 model Transaction {
-  id              String        @id @default(cuid())
+  id              String          @id @default(cuid())
   branchId        String
-  branch          Branch        @relation(fields: [branchId], references: [id])
+  branch          Branch          @relation(fields: [branchId], references: [id])
   kind            TxKind
   memo            String
-  idempotencyKey  String        @unique
+  idempotencyKey  String          @unique
   createdByUserId String
-  createdBy       User          @relation(fields: [createdByUserId], references: [id])
-  postedAt        DateTime      @default(now())
+  createdBy       User            @relation(fields: [createdByUserId], references: [id])
+  postedAt        DateTime        @default(now())
   entries         LedgerEntry[]
+  paymentRequest  PaymentRequest?
 
   @@index([postedAt])
 }
 
 model LedgerEntry {
-  id            String      @id @default(cuid())
+  id            String       @id @default(cuid())
   transactionId String
-  transaction   Transaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  transaction   Transaction  @relation(fields: [transactionId], references: [id], onDelete: Cascade)
   accountId     String?
   account       BankAccount? @relation(fields: [accountId], references: [id])
   bucketId      String?
-  bucket        Bucket?     @relation(fields: [bucketId], references: [id])
+  bucket        Bucket?      @relation(fields: [bucketId], references: [id])
   glCode        String?
   side          EntrySide
   amountCents   BigInt
@@ -262,6 +424,7 @@ enum OwnershipRole {
   JOINT
   CUSTODIAN
   MINOR
+  SIGNER
 }
 
 enum TxKind {

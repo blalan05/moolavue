@@ -7,7 +7,7 @@ export default defineConfig({
   // Turnkey streaming SSR: no index.html and no entry files — the plugin
   // generates the entries around src/App.tsx, wrapped in src/Document.tsx.
   // `vite build` emits client assets to dist/client and the request handler
-  // to dist/server, plus the Node server (dist/server/node.js) `npm start` runs.
+  // to dist/server, plus the Node-shaped server (dist/server/node.js) `bun start` runs.
   plugins: [
     solid({
       start: {
@@ -39,6 +39,9 @@ export default defineConfig({
   },
   test: {
     globals: false,
+    // bunfig.toml runs Vitest on Bun, whose child_process lacks the IPC
+    // channel unref() the default `forks` pool calls.
+    pool: 'threads',
     setupFiles: ['./vitest-setup.ts'],
     // Two projects because they need different halves of the framework:
     // component tests run in a DOM against the browser build, server-runtime
@@ -60,6 +63,9 @@ export default defineConfig({
           // plugin automatically (server conditions, framework inlined).
           environment: 'node',
           include: ['src/server/**/*.test.ts'],
+          // Creates, migrates, and empties a separate `_test` database.
+          globalSetup: ['./vitest-global-setup.ts'],
+          setupFiles: ['./vitest-server-setup.ts'],
           alias: [
             // Tests run outside the turnkey server: the plugin's env module
             // is stubbed with the same contract (live process.env reads).

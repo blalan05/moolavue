@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { normalizePostalCode, normalizeState } from "../domain/address";
-import { assertBalanced } from "../domain/ledger";
+import { assertBalanced, availableOf, foldEntries } from "../domain/ledger";
 import { formatUsd, parseDollars } from "../domain/money";
 
 describe("money", () => {
@@ -49,5 +49,46 @@ describe("ledger", () => {
         { accountId: "checking", side: "CREDIT", amountCents: 90n },
       ]),
     ).toThrow(/match/);
+  });
+
+  it("rejects malformed legs", () => {
+    expect(() => assertBalanced([{ glCode: "VAULT", side: "DEBIT", amountCents: 1n }])).toThrow(
+      /at least two/,
+    );
+    expect(() =>
+      assertBalanced([
+        { glCode: "VAULT", side: "DEBIT", amountCents: 0n },
+        { accountId: "a", side: "CREDIT", amountCents: 0n },
+      ]),
+    ).toThrow(/positive/);
+    expect(() =>
+      assertBalanced([
+        { accountId: "a", glCode: "VAULT", side: "DEBIT", amountCents: 1n },
+        { accountId: "b", side: "CREDIT", amountCents: 1n },
+      ]),
+    ).toThrow(/both/);
+    expect(() =>
+      assertBalanced([
+        { side: "DEBIT", amountCents: 1n },
+        { accountId: "b", side: "CREDIT", amountCents: 1n },
+      ]),
+    ).toThrow(/member account or the vault/);
+    expect(() =>
+      assertBalanced([
+        { glCode: "VAULT", bucketId: "x", side: "DEBIT", amountCents: 1n },
+        { accountId: "b", side: "CREDIT", amountCents: 1n },
+      ]),
+    ).toThrow(/bucket entry must name its account/);
+  });
+
+  it("folds entries into a balance and what is set aside", () => {
+    const folded = foldEntries([
+      { bucketId: null, side: "CREDIT", amountCents: 10_000n },
+      { bucketId: null, side: "DEBIT", amountCents: 3_000n },
+      { bucketId: "emergency", side: "CREDIT", amountCents: 3_000n },
+      { bucketId: null, side: "DEBIT", amountCents: 500n },
+    ]);
+    expect(folded).toEqual({ balance: 9_500n, allocated: 3_000n });
+    expect(availableOf(folded)).toBe(6_500n);
   });
 });

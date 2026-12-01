@@ -33,6 +33,8 @@ export default function SignIn() {
         <li><code>jordan@moolavue.test</code> — member, joint checking and a custodial account</li>
         <li><code>riley@moolavue.test</code> — joint owner on the household checking</li>
         <li><code>avery@moolavue.test</code> — teller at the Main Street branch</li>
+        <li><code>casey@moolavue.test</code> — manager of the Monroe Street branch, with its reports</li>
+        <li><code>morgan@moolavue.test</code> — bank president, with reports for every branch</li>
       </ul>
     </main>
   );

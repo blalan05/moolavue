@@ -3,19 +3,20 @@
   "version": "0.0.0",
   "description": "Educational regional-bank practice app. Fake data only.",
   "type": "module",
+  "packageManager": "bun@1.4.4",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "start": "node --env-file-if-exists=.env dist/server/node.js",
+    "start": "bun dist/server/node.js",
     "serve": "vite preview",
     "test": "vitest",
     "lint": "oxlint src",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
-    "db:seed": "tsx prisma/seed.ts"
+    "db:seed": "bun prisma/seed.ts"
   },
   "prisma": {
-    "seed": "tsx prisma/seed.ts"
+    "seed": "bun prisma/seed.ts"
   },
   "license": "MIT",
   "devDependencies": {
@@ -31,7 +32,6 @@
     "jsdom": "^31.0.0",
     "oxlint": "~1.92.0",
     "prisma": "^7.10.1",
-    "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vite": "^8.3.8",
     "vitest": "^5.1.0"

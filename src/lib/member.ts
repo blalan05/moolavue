@@ -4,9 +4,14 @@ import { formAction, query } from "@solidjs/router";
 import { formatDay, formatStamp } from "../domain/format";
 import { productLabel, roleLabel, householdRoleLabel, txKindLabel } from "../domain/labels";
 import { accountsForPerson, assertCanDebit, canDebit, requirePerson } from "../server/access";
-import { readAmount, readIdempotencyKey, readMailingAddress, readMemo } from "../server/forms";
+import { auth } from "../server/auth";
+import { readAmount, readIdempotencyKey, readMailingAddress, readMemo, readSecurityAnswers } from "../server/forms";
+import { applySetCookies, requestEvent } from "../server/http";
 import { balancesFor, postTransaction } from "../server/ledger";
+import { assertSameOwner } from "../server/members";
+import { approvePayment, closePayment, debitOrRequest } from "../server/organizations";
 import { prisma } from "../server/prisma";
+import { checkLoginPassword, setPin, setSecurityAnswers } from "../server/verification";
 
 export const getHome = query(async () => {
   "use server";
@@ -48,6 +53,7 @@ export const getHome = query(async () => {
         number: account.number,
         nickname: account.nickname,
         product: productLabel(account.product),
+        organization: account.organization?.legalName ?? null,
         role: owner ? roleLabel(owner.role) : "",
         canMove: owner ? canDebit(owner.role) : false,
         balance: money.balance.toString(),
@@ -111,8 +117,12 @@ export const getAccount = query(async (accountId: string) => {
       direction: entry.side === "CREDIT" ? "in" : "out",
       amount: entry.amountCents.toString(),
     })),
+    organization: account.organization?.legalName ?? null,
     targets: accounts
-      .filter((item) => item.id !== account.id && item.status === "OPEN")
+      .filter(
+        (item) =>
+          item.id !== account.id && item.status === "OPEN" && item.organizationId === account.organizationId,
+      )
       .map((item) => ({
         id: item.id,
         label: `${item.nickname ?? productLabel(item.product)} · ${item.number}`,
@@ -152,6 +162,65 @@ export const getProfile = query(async () => {
       : { line1: "", line2: "", city: "", state: "", postalCode: "" },
   };
 }, "profile");
+
+export const getSecurity = query(async () => {
+  "use server";
+  const viewer = await requirePerson();
+  const [person, answers] = await Promise.all([
+    prisma.person.findUniqueOrThrow({ where: { id: viewer.person.id }, select: { verificationPinHash: true } }),
+    prisma.securityAnswer.findMany({
+      where: { personId: viewer.person.id },
+      select: { questionId: true },
+      orderBy: { questionId: "asc" },
+    }),
+  ]);
+  return { hasPin: !!person.verificationPinHash, questionIds: answers.map((answer) => answer.questionId) };
+}, "security");
+
+export const setMemberPin = formAction(async (form: FormData) => {
+  "use server";
+  const viewer = await requirePerson();
+  const pin = String(form.get("pin") ?? "");
+  if (pin !== String(form.get("confirmPin") ?? "")) throw markSafeError(new Error("The two PINs do not match."));
+  await checkLoginPassword(viewer.userId, String(form.get("currentPassword") ?? ""));
+  await setPin(viewer.person.id, pin);
+  return true;
+});
+
+export const setMemberAnswers = formAction(async (form: FormData) => {
+  "use server";
+  const viewer = await requirePerson();
+  await checkLoginPassword(viewer.userId, String(form.get("currentPassword") ?? ""));
+  await setSecurityAnswers(viewer.person.id, readSecurityAnswers(form));
+  return true;
+});
+
+export const changePassword = formAction(async (form: FormData) => {
+  "use server";
+  await requirePerson();
+  const newPassword = String(form.get("newPassword") ?? "");
+  if (newPassword !== String(form.get("confirmPassword") ?? "")) {
+    throw markSafeError(new Error("The two new passwords do not match."));
+  }
+  if (newPassword.length < 10) throw markSafeError(new Error("Use at least 10 characters."));
+  let response: Response;
+  try {
+    response = await auth.api.changePassword({
+      body: {
+        currentPassword: String(form.get("currentPassword") ?? ""),
+        newPassword,
+        revokeOtherSessions: true,
+      },
+      headers: requestEvent().request.headers,
+      asResponse: true,
+    });
+  } catch {
+    throw markSafeError(new Error("That did not work. Check your current password."));
+  }
+  applySetCookies(response);
+  if (!response.ok) throw markSafeError(new Error("That did not work. Check your current password."));
+  return true;
+});
 
 export const updateMailingAddress = formAction(async (form: FormData) => {
   "use server";
@@ -194,17 +263,74 @@ export const transferFunds = formAction(async (fromAccountId: string, form: Form
   }
   const source = await prisma.bankAccount.findUnique({ where: { id: fromAccountId } });
   if (!source) throw markSafeError(new Error("That account is not on your profile."));
-  await postTransaction({
-    branchId: source.branchId,
+  await assertSameOwner(fromAccountId, toAccountId);
+  const amountCents = readAmount(form.get("amount"));
+  return debitOrRequest({
     kind: "TRANSFER",
-    memo: readMemo(form.get("memo")),
-    idempotencyKey: readIdempotencyKey(form.get("idempotencyKey")),
-    createdByUserId: viewer.userId,
-    legs: [
-      { accountId: fromAccountId, side: "DEBIT", amountCents: readAmount(form.get("amount")) },
-      { accountId: toAccountId, side: "CREDIT", amountCents: readAmount(form.get("amount")) },
-    ],
+    requestedById: viewer.person.id,
+    fromAccountId,
+    toAccountId,
+    amountCents,
+    post: {
+      branchId: source.branchId,
+      kind: "TRANSFER",
+      memo: readMemo(form.get("memo")),
+      idempotencyKey: readIdempotencyKey(form.get("idempotencyKey")),
+      createdByUserId: viewer.userId,
+      legs: [
+        { accountId: fromAccountId, side: "DEBIT", amountCents },
+        { accountId: toAccountId, side: "CREDIT", amountCents },
+      ],
+    },
   });
+});
+
+export const getApprovals = query(async () => {
+  "use server";
+  const viewer = await requirePerson();
+  const requests = await prisma.paymentRequest.findMany({
+    where: {
+      status: "PENDING",
+      organization: { members: { some: { personId: viewer.person.id, isSigner: true } } },
+    },
+    include: {
+      organization: { select: { legalName: true } },
+      fromAccount: { select: { number: true, nickname: true, product: true } },
+      toAccount: { select: { number: true, nickname: true, product: true } },
+      requestedBy: { select: { firstName: true, lastName: true } },
+    },
+    orderBy: { createdAt: "asc" },
+  });
+  const label = (account: { number: string; nickname: string | null; product: "CHECKING" | "SAVINGS" }) =>
+    `${account.nickname ?? productLabel(account.product)} · ${account.number}`;
+  return requests.map((request) => ({
+    id: request.id,
+    organization: request.organization.legalName,
+    kind: request.kind === "WITHDRAWAL" ? "Cash withdrawal" : "Transfer",
+    atCounter: request.kind === "WITHDRAWAL",
+    from: label(request.fromAccount),
+    to: request.toAccount ? label(request.toAccount) : null,
+    amount: request.amountCents.toString(),
+    memo: request.memo,
+    requestedBy: `${request.requestedBy.firstName} ${request.requestedBy.lastName}`,
+    mine: request.requestedById === viewer.person.id,
+    when: formatStamp(request.createdAt),
+  }));
+}, "approvals");
+
+export const approveRequest = formAction(async (requestId: string, _form: FormData) => {
+  "use server";
+  const viewer = await requirePerson();
+  await approvePayment(requestId, viewer.person.id, viewer.userId, "online");
+  return true;
+});
+
+/** Declines someone else's request, or cancels the viewer's own. */
+export const closeRequest = formAction(async (requestId: string, _form: FormData) => {
+  "use server";
+  const viewer = await requirePerson();
+  await closePayment(requestId, viewer.person.id, viewer.userId);
+  return true;
 });
 
 export const moveBucket = formAction(async (accountId: string, form: FormData) => {

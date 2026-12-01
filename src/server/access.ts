@@ -1,6 +1,7 @@
 import "server-only";
 import { markSafeError } from "@solidjs/web";
 
+import { canViewReports } from "../domain/labels";
 import { auth } from "./auth";
 import { requestEvent } from "./http";
 import { prisma } from "./prisma";
@@ -17,8 +18,8 @@ export type Viewer = {
   } | null;
 };
 
-const viewRoles = ["PRIMARY", "JOINT", "CUSTODIAN", "MINOR"] as const;
-const debitRoles = ["PRIMARY", "JOINT", "CUSTODIAN"] as const;
+const viewRoles = ["PRIMARY", "JOINT", "CUSTODIAN", "MINOR", "SIGNER"] as const;
+const debitRoles = ["PRIMARY", "JOINT", "CUSTODIAN", "SIGNER"] as const;
 
 export async function loadViewer(): Promise<Viewer | null> {
   const session = await auth.api.getSession({
@@ -64,6 +65,14 @@ export async function requireStaff() {
   return { ...viewer, staff: viewer.staff };
 }
 
+// The president (BANK_ADMIN) reads every branch; a branch manager reads
+// their own branch. Tellers have no reports.
+export function reportScopeFor(staff: Viewer["staff"]) {
+  if (!staff || !canViewReports(staff.role)) return null;
+  if (staff.role === "BANK_ADMIN") return { branchId: null, label: "All branches" };
+  return { branchId: staff.branchId, label: staff.branchName };
+}
+
 export async function accountsForPerson(personId: string) {
   return prisma.bankAccount.findMany({
     where: { owners: { some: { personId, role: { in: [...viewRoles] } } } },
@@ -71,6 +80,7 @@ export async function accountsForPerson(personId: string) {
       branch: { select: { name: true, code: true } },
       owners: { include: { person: { select: { id: true, firstName: true, lastName: true } } } },
       buckets: { orderBy: { name: "asc" } },
+      organization: { select: { id: true, legalName: true } },
     },
     orderBy: { openedAt: "asc" },
   });

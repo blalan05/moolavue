@@ -1,6 +1,6 @@
 import { Title } from "@solidjs/meta";
 import { type RouteDefinition, type RouteProps } from "@solidjs/router";
-import { For, Show, createMemo } from "solid-js";
+import { For, Show, createMemo, createSignal } from "solid-js";
 
 import { BankForm } from "../../../components/BankForm";
 import { formatUsd } from "../../../domain/money";
@@ -12,12 +12,14 @@ export const route = {
 
 export default function AccountPage(props: RouteProps<"/app/accounts/:id">) {
   const account = createMemo(() => getAccount(props.params.id));
+  const [transferNote, setTransferNote] = createSignal("");
 
   return (
     <main class="wrap">
       <Title>{account().nickname ?? account().productLabel} - MoolaVue Bank</Title>
       <p class="eyebrow">
-        <a href="/app">Accounts</a> · {account().productLabel} · {account().role}
+        <a href="/app">Accounts</a> · {account().organization ? `${account().organization} · ` : ""}
+        {account().productLabel} · {account().role}
       </p>
       <h1>{account().nickname ?? account().productLabel}</h1>
       <p class="money">{formatUsd(account().balance)}</p>
@@ -87,7 +89,20 @@ export default function AccountPage(props: RouteProps<"/app/accounts/:id">) {
 
       <Show when={account().canMove && account().targets.length > 0}>
         <h2>Transfer</h2>
-        <BankForm action={transferFunds.with(account().id)} submitLabel="Transfer">
+        <Show when={transferNote()}>
+          <p class="notice">{transferNote()}</p>
+        </Show>
+        <BankForm
+          action={transferFunds.with(account().id)}
+          submitLabel="Transfer"
+          onDone={(outcome: { status: string }) =>
+            setTransferNote(
+              outcome.status === "pending"
+                ? "That is over the organization's limit, so it waits for a second signer to approve."
+                : "Transfer done.",
+            )
+          }
+        >
           <div class="row">
             <label>
               To
