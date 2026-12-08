@@ -1,9 +1,11 @@
+import { prismaAdapter } from "@prisma/orm-better-auth";
 import { betterAuth } from "better-auth";
-import { prismaAdapter } from "better-auth/adapters/prisma";
 import { inject } from "vitest";
 
+import { toDay } from "../../domain/format";
 import type { Leg } from "../../domain/ledger";
-import { prisma } from "../prisma";
+import { db } from "../db";
+import { entryOf } from "../ledger";
 
 export const hasDatabase = inject("testDatabaseUrl") !== null;
 
@@ -12,7 +14,7 @@ export const PASSWORD = "MoolaVue-test-1";
 // The app's auth instance has sign-up closed; tests create logins the way
 // the seed does, through a second instance on the same tables.
 const signUpAuth = betterAuth({
-  database: prismaAdapter(prisma, { provider: "postgresql" }),
+  database: prismaAdapter(db),
   emailAndPassword: { enabled: true },
   secret: process.env.BETTER_AUTH_SECRET,
   baseURL: process.env.BETTER_AUTH_URL,
@@ -27,20 +29,16 @@ function digits(length: number) {
 }
 
 export async function createBranch() {
-  const bank = await prisma.bank.create({
-    data: { name: `Test bank ${uid()}`, routingNumber: digits(9) },
-  });
-  return prisma.branch.create({
-    data: {
-      bankId: bank.id,
-      name: `Branch ${uid()}`,
-      code: digits(6),
-      phone: "608-555-0100",
-      line1: "1 Test Street",
-      city: "Madison",
-      state: "WI",
-      postalCode: "53703",
-    },
+  const bank = await db.orm.public.Bank.create({ name: `Test bank ${uid()}`, routingNumber: digits(9) });
+  return db.orm.public.Branch.create({
+    bankId: bank.id,
+    name: `Branch ${uid()}`,
+    code: digits(6),
+    phone: "608-555-0100",
+    line1: "1 Test Street",
+    city: "Madison",
+    state: "WI",
+    postalCode: "53703",
   });
 }
 
@@ -51,14 +49,12 @@ export async function createLogin(name = "Test User") {
 }
 
 export async function createPerson(userId?: string) {
-  return prisma.person.create({
-    data: {
-      userId,
-      firstName: "Test",
-      lastName: `Person ${uid()}`,
-      dateOfBirth: new Date("1990-01-01"),
-      taxIdLast4: "0000",
-    },
+  return db.orm.public.Person.create({
+    userId: userId ?? null,
+    firstName: "Test",
+    lastName: `Person ${uid()}`,
+    dateOfBirth: toDay(new Date("1990-01-01")),
+    taxIdLast4: "0000",
   });
 }
 
@@ -67,9 +63,7 @@ export async function createStaff(
   role: "TELLER" | "BRANCH_MANAGER" | "BANK_ADMIN" = "TELLER",
 ) {
   const login = await createLogin(`Test ${role}`);
-  await prisma.staffAssignment.create({
-    data: { userId: login.userId, branchId, role },
-  });
+  await db.orm.public.StaffAssignment.create({ userId: login.userId, branchId, role });
   return login;
 }
 
@@ -80,17 +74,16 @@ export async function createAccount(input: {
   buckets?: string[];
   status?: "OPEN" | "FROZEN" | "CLOSED";
 }) {
-  return prisma.bankAccount.create({
-    data: {
-      branchId: input.branchId,
-      product: input.product,
-      number: `${digits(4)}-${digits(8)}`,
-      status: input.status,
-      owners: { create: input.owners.map(([personId, role]) => ({ personId, role })) },
-      buckets: { create: (input.buckets ?? []).map((name) => ({ name })) },
-    },
-    include: { buckets: true },
+  const buckets = input.buckets ?? [];
+  const account = await db.orm.public.BankAccount.create({
+    branchId: input.branchId,
+    product: input.product,
+    number: `${digits(4)}-${digits(8)}`,
+    ...(input.status ? { status: input.status } : {}),
+    owners: (owners) => owners.create(input.owners.map(([personId, role]) => ({ personId, role }))),
+    ...(buckets.length > 0 ? { buckets: (rows) => rows.create(buckets.map((name) => ({ name }))) } : {}),
   });
+  return { ...account, buckets: await db.orm.public.Bucket.where({ accountId: account.id }).all() };
 }
 
 // Writes ledger entries directly, bypassing postTransaction's checks, to
@@ -101,23 +94,13 @@ export async function postDirect(
   legs: Leg[],
   kind: "OPENING" | "DEPOSIT" | "WITHDRAWAL" | "TRANSFER" | "BUCKET_MOVE" = "OPENING",
 ) {
-  return prisma.transaction.create({
-    data: {
-      branchId,
-      kind,
-      memo: "Test setup",
-      idempotencyKey: `setup-${uid()}`,
-      createdByUserId,
-      entries: {
-        create: legs.map((leg) => ({
-          accountId: leg.accountId,
-          bucketId: leg.bucketId,
-          glCode: leg.glCode,
-          side: leg.side,
-          amountCents: leg.amountCents,
-        })),
-      },
-    },
+  return db.orm.public.Transaction.create({
+    branchId,
+    kind,
+    memo: "Test setup",
+    idempotencyKey: `setup-${uid()}`,
+    createdByUserId,
+    entries: (entries) => entries.create(legs.map(entryOf)),
   });
 }
 

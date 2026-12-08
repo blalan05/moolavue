@@ -1,3 +1,4 @@
+import { or } from "@prisma/orm-postgres/orm-client";
 import { markSafeError, redirect } from "@solidjs/web";
 import { formAction, query } from "@solidjs/router";
 
@@ -62,7 +63,7 @@ import {
   setLoginEnabled,
   transferBetween,
 } from "../server/members";
-import { prisma } from "../server/prisma";
+import { db, likeText } from "../server/db";
 import {
   requireVerified,
   setPin,
@@ -147,18 +148,11 @@ export const searchOrganizations = query(async (term: string) => {
   "use server";
   await requireStaff();
   const queryText = term.trim();
-  const organizations = await prisma.organization.findMany({
-    where: queryText
-      ? {
-          OR: [
-            { legalName: { contains: queryText, mode: "insensitive" } },
-            { dbaName: { contains: queryText, mode: "insensitive" } },
-          ],
-        }
-      : {},
-    orderBy: { legalName: "asc" },
-    take: 20,
-  });
+  const pattern = `%${likeText(queryText)}%`;
+  const all = db.orm.public.Organization.orderBy((o) => o.legalName.asc()).limit(20);
+  const organizations = await (
+    queryText ? all.where((o) => or(o.legalName.ilike(pattern), o.dbaName.ilike(pattern))) : all
+  ).all();
   return organizations.map((organization) => ({
     id: organization.id,
     name: organization.legalName,
@@ -171,20 +165,15 @@ export const searchPeople = query(async (term: string) => {
   "use server";
   await requireStaff();
   const queryText = term.trim();
-  const people = await prisma.person.findMany({
-    where: queryText
-      ? {
-          OR: [
-            { lastName: { contains: queryText, mode: "insensitive" } },
-            { firstName: { contains: queryText, mode: "insensitive" } },
-            { email: { contains: queryText, mode: "insensitive" } },
-          ],
-        }
-      : {},
-    orderBy: [{ lastName: "asc" }, { firstName: "asc" }],
-    take: 20,
-    select: { id: true, firstName: true, lastName: true, email: true, dateOfBirth: true },
-  });
+  const pattern = `%${likeText(queryText)}%`;
+  const all = db.orm.public.Person.orderBy([(p) => p.lastName.asc(), (p) => p.firstName.asc()])
+    .limit(20)
+    .select("id", "firstName", "lastName", "email", "dateOfBirth");
+  const people = await (
+    queryText
+      ? all.where((p) => or(p.lastName.ilike(pattern), p.firstName.ilike(pattern), p.email.ilike(pattern)))
+      : all
+  ).all();
   return people.map((person) => ({
     id: person.id,
     name: `${person.firstName} ${person.lastName}`,
@@ -196,38 +185,29 @@ export const searchPeople = query(async (term: string) => {
 export const getStaffPerson = query(async (personId: string) => {
   "use server";
   const viewer = await requireStaff();
-  const person = await prisma.person.findUnique({
-    where: { id: personId },
-    include: {
-      addresses: { orderBy: { kind: "asc" } },
-      households: {
-        include: {
-          household: {
-            include: {
-              members: {
-                include: { person: { select: { firstName: true, lastName: true, dateOfBirth: true } } },
-                orderBy: [{ role: "asc" }, { person: { firstName: "asc" } }],
-              },
-            },
-          },
-        },
-      },
-      ownerships: {
-        include: {
-          account: {
-            include: {
-              owners: { include: { person: { select: { firstName: true, lastName: true } } } },
-              organization: { select: { id: true, legalName: true } },
-            },
-          },
-        },
-        orderBy: { account: { openedAt: "asc" } },
-      },
-      organizations: {
-        include: { organization: { select: { id: true, legalName: true, entityType: true } } },
-      },
-    },
-  });
+  const person = await db.orm.public.Person.include("addresses", (addresses) => addresses.orderBy((a) => a.kind.asc()))
+    .include("households", (households) =>
+      households.include("household", (household) =>
+        household.include("members", (members) =>
+          members
+            .include("person", (member) => member.select("firstName", "lastName", "dateOfBirth"))
+            .orderBy([(m) => m.role.asc(), (m) => m.person.firstName.asc()]),
+        ),
+      ),
+    )
+    .include("ownerships", (ownerships) =>
+      ownerships
+        .include("account", (account) =>
+          account
+            .include("owners", (owners) => owners.include("person", (owner) => owner.select("firstName", "lastName")))
+            .include("organization", (organization) => organization.select("id", "legalName")),
+        )
+        .orderBy((o) => o.account.openedAt.asc()),
+    )
+    .include("organizations", (organizations) =>
+      organizations.include("organization", (organization) => organization.select("id", "legalName", "entityType")),
+    )
+    .first({ id: personId });
   if (!person) throw markSafeError(new Error("No member with that id."));
   const accountIds = person.ownerships.map((ownership) => ownership.accountId);
   const [balances, verification] = await Promise.all([
@@ -252,7 +232,7 @@ export const getStaffPerson = query(async (personId: string) => {
         method: verificationMethodLabel(event.method),
         success: event.success,
         detail: event.method === "QUESTION" && event.detail ? questionText(event.detail) : event.detail,
-        staff: event.staffUser.name,
+        staff: event.staffUser!.name,
       })),
     },
     email: person.email,
@@ -265,12 +245,12 @@ export const getStaffPerson = query(async (personId: string) => {
     staffRole: staffRoleLabel(viewer.staff.role),
     households: person.households.map((membership) => ({
       id: membership.householdId,
-      name: membership.household.name,
+      name: membership.household!.name,
       role: householdRoleLabel(membership.role),
-      members: membership.household.members.map((member) => ({
+      members: membership.household!.members.map((member) => ({
         personId: member.personId,
-        name: `${member.person.firstName} ${member.person.lastName}`,
-        dateOfBirth: formatDay(member.person.dateOfBirth),
+        name: `${member.person!.firstName} ${member.person!.lastName}`,
+        dateOfBirth: formatDay(member.person!.dateOfBirth),
         role: member.role,
       })),
     })),
@@ -282,31 +262,32 @@ export const getStaffPerson = query(async (personId: string) => {
         .join(", "),
     })),
     accounts: person.ownerships.map((ownership) => {
+      const account = ownership.account!;
       const money = balances.get(ownership.accountId) ?? { balance: 0n, available: 0n };
       return {
-        id: ownership.account.id,
-        number: ownership.account.number,
-        nickname: ownership.account.nickname,
-        product: productLabel(ownership.account.product),
-        status: ownership.account.status,
+        id: account.id,
+        number: account.number,
+        nickname: account.nickname,
+        product: productLabel(account.product),
+        status: account.status,
         role: roleLabel(ownership.role),
         canDebit: canDebit(ownership.role),
         balance: money.balance.toString(),
         available: money.available.toString(),
-        organization: ownership.account.organization
-          ? { id: ownership.account.organization.id, name: ownership.account.organization.legalName }
+        organization: account.organization
+          ? { id: account.organization.id, name: account.organization.legalName }
           : null,
-        owners: ownership.account.organization
-          ? [`${ownership.account.organization.legalName} (Owner)`]
-          : ownership.account.owners.map(
-              (owner) => `${owner.person.firstName} ${owner.person.lastName} (${roleLabel(owner.role)})`,
+        owners: account.organization
+          ? [`${account.organization.legalName} (Owner)`]
+          : account.owners.map(
+              (owner) => `${owner.person!.firstName} ${owner.person!.lastName} (${roleLabel(owner.role)})`,
             ),
       };
     }),
     organizations: person.organizations.map((membership) => ({
-      id: membership.organization.id,
-      name: membership.organization.legalName,
-      type: organizationTypeLabel(membership.organization.entityType),
+      id: membership.organization!.id,
+      name: membership.organization!.legalName,
+      type: organizationTypeLabel(membership.organization!.entityType),
       roles: memberRolesLabel(membership),
       title: membership.title,
     })),
@@ -326,13 +307,13 @@ export const getStaffAccount = query(async (memberId: string, accountId: string)
     product: productLabel(account.product),
     status: account.status,
     role: roleLabel(role),
-    branch: account.branch.name,
+    branch: account.branch!.name,
     openedOn: formatDay(account.openedAt),
     balance: money.balance.toString(),
     available: money.available.toString(),
     owners: account.owners.map((owner) => ({
-      personId: owner.person.id,
-      name: `${owner.person.firstName} ${owner.person.lastName}`,
+      personId: owner.person!.id,
+      name: `${owner.person!.firstName} ${owner.person!.lastName}`,
       role: roleLabel(owner.role),
     })),
     total,
@@ -497,29 +478,29 @@ export const postCash = formAction(async (memberId: string, form: FormData) => {
 export const getStaffOrganization = query(async (organizationId: string) => {
   "use server";
   const viewer = await requireStaff();
-  const organization = await prisma.organization.findUnique({
-    where: { id: organizationId },
-    include: {
-      members: {
-        include: { person: { select: { id: true, firstName: true, lastName: true, dateOfBirth: true } } },
-        orderBy: [{ isController: "desc" }, { ownershipPercent: { sort: "desc", nulls: "last" } }],
-      },
-      documents: { include: { receivedBy: { select: { name: true } } } },
-      accounts: { orderBy: { openedAt: "asc" } },
-      paymentRequests: {
-        include: {
-          fromAccount: { select: { number: true, nickname: true, product: true } },
-          toAccount: { select: { number: true, nickname: true, product: true } },
-          requestedBy: { select: { firstName: true, lastName: true } },
-          decidedBy: { select: { firstName: true, lastName: true } },
-          enteredBy: { select: { name: true } },
-        },
-        orderBy: { createdAt: "desc" },
-        take: 30,
-      },
-    },
-  });
+  const organization = await db.orm.public.Organization.include("members", (members) =>
+    members
+      .include("person", (person) => person.select("id", "firstName", "lastName", "dateOfBirth"))
+      .orderBy((m) => m.ownershipPercent.desc({ nulls: "last" })),
+  )
+    .include("documents", (documents) =>
+      documents.include("receivedBy", (user) => user.select("name")),
+    )
+    .include("accounts", (accounts) => accounts.orderBy((a) => a.openedAt.asc()))
+    .include("paymentRequests", (requests) =>
+      requests
+        .include("fromAccount", (account) => account.select("number", "nickname", "product"))
+        .include("toAccount", (account) => account.select("number", "nickname", "product"))
+        .include("requestedBy", (person) => person.select("firstName", "lastName"))
+        .include("decidedBy", (person) => person.select("firstName", "lastName"))
+        .include("enteredBy", (user) => user.select("name"))
+        .orderBy((r) => r.createdAt.desc())
+        .limit(30),
+    )
+    .first({ id: organizationId });
   if (!organization) throw markSafeError(new Error("No organization with that id."));
+  // Controllers first; the sort is stable, so ownership order holds within each group.
+  organization.members.sort((a, b) => Number(b.isController) - Number(a.isController));
   const [balances, checks] = await Promise.all([
     balancesFor(organization.accounts.map((account) => account.id)),
     Promise.all(organization.members.map((member) => verificationStatus(member.personId, viewer.userId))),
@@ -534,13 +515,13 @@ export const getStaffOrganization = query(async (organizationId: string) => {
     isWithdrawal: request.kind === "WITHDRAWAL",
     status: request.status,
     statusLabel: paymentStatusLabel(request.status),
-    from: accountLabel(request.fromAccount),
+    from: accountLabel(request.fromAccount!),
     to: request.toAccount ? accountLabel(request.toAccount) : null,
     amount: request.amountCents.toString(),
     memo: request.memo,
     requestedById: request.requestedById,
-    requestedBy: name(request.requestedBy),
-    enteredBy: request.enteredBy.name,
+    requestedBy: name(request.requestedBy!),
+    enteredBy: request.enteredBy!.name,
     decidedBy: request.decidedBy ? name(request.decidedBy) : null,
     when: formatStamp(request.createdAt),
     decidedAt: request.decidedAt ? formatStamp(request.decidedAt) : null,
@@ -575,13 +556,13 @@ export const getStaffOrganization = query(async (organizationId: string) => {
       return {
         kind,
         label: DOCUMENTS[kind],
-        received: doc ? `${formatStamp(doc.receivedAt)} by ${doc.receivedBy.name}` : null,
+        received: doc ? `${formatStamp(doc.receivedAt)} by ${doc.receivedBy!.name}` : null,
       };
     }),
     members: organization.members.map((member, index) => ({
       personId: member.personId,
-      name: name(member.person),
-      dateOfBirth: formatDay(member.person.dateOfBirth),
+      name: name(member.person!),
+      dateOfBirth: formatDay(member.person!.dateOfBirth),
       title: member.title,
       isSigner: member.isSigner,
       isController: member.isController,

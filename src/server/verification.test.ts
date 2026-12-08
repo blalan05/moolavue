@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { MAX_MISSES, normalizeAnswer, readPin } from "../domain/verification";
-import { prisma } from "./prisma";
+import { db } from "./db";
 import { PASSWORD, createBranch, createLogin, createPerson, createStaff, hasDatabase } from "./testing/fixtures";
 import {
   checkLoginPassword,
@@ -35,7 +35,9 @@ describe.skipIf(!hasDatabase)("verification", () => {
   let otherTeller: string;
   let manager: string;
 
-  const userIdOf = async (email: string) => (await prisma.user.findUniqueOrThrow({ where: { email } })).id;
+  const userIdOf = async (email: string) => (await db.orm.public.User.firstOrThrow({ email })).id;
+  const countEvents = async (where: { personId: string; method?: "PIN" }) =>
+    (await db.orm.public.VerificationEvent.where(where).aggregate((a) => ({ n: a.count() }))).n;
 
   beforeAll(async () => {
     const branch = await createBranch();
@@ -63,10 +65,7 @@ describe.skipIf(!hasDatabase)("verification", () => {
       { questionId: "first-pet", answer: "Biscuit" },
       { questionId: "birth-city", answer: "Eau Claire" },
     ]);
-    const stored = await prisma.person.findUniqueOrThrow({
-      where: { id: member.id },
-      include: { securityAnswers: true },
-    });
+    const stored = await db.orm.public.Person.include("securityAnswers").firstOrThrow({ id: member.id });
     expect(stored.verificationPinHash).not.toContain("8642");
     for (const answer of stored.securityAnswers) {
       expect(answer.answerHash).not.toMatch(/biscuit|eau claire/i);
@@ -106,7 +105,7 @@ describe.skipIf(!hasDatabase)("verification", () => {
     await expect(verifyByPin(member.id, teller, "0000")).rejects.toThrow(/locked/);
     await expect(verifyByPin(member.id, teller, "2468")).rejects.toThrow(/locked/);
     expect((await verificationStatus(member.id, teller)).locked).toBe(true);
-    expect(await prisma.verificationEvent.count({ where: { personId: member.id, method: "PIN" } })).toBe(MAX_MISSES);
+    expect(await countEvents({ personId: member.id, method: "PIN" })).toBe(MAX_MISSES);
 
     await verifyByPhotoId(member.id, teller, { kind: "drivers-license", last4: "x123", matches: true });
     await requireVerified(member.id, teller);
@@ -124,14 +123,14 @@ describe.skipIf(!hasDatabase)("verification", () => {
       verifyByPhotoId(member.id, teller, { kind: "passport", last4: "1234", matches: false }),
     ).rejects.toThrow(/Confirm/);
     await verifyByPhotoId(member.id, teller, { kind: "passport", last4: "ab12", matches: true });
-    const event = await prisma.verificationEvent.findFirstOrThrow({ where: { personId: member.id } });
+    const event = await db.orm.public.VerificationEvent.firstOrThrow({ personId: member.id });
     expect(event).toMatchObject({ method: "PHOTO_ID", success: true, detail: "Passport ending AB12" });
   });
 
   it("does not count a check against a member with no PIN", async () => {
     const member = await createPerson();
     await expect(verifyByPin(member.id, teller, "2468")).rejects.toThrow(/not set a PIN/);
-    expect(await prisma.verificationEvent.count({ where: { personId: member.id } })).toBe(0);
+    expect(await countEvents({ personId: member.id })).toBe(0);
   });
 
   it("checks a member's current password", async () => {

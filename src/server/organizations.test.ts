@@ -14,7 +14,7 @@ import {
   setDualApproval,
   setOrganizationMember,
 } from "./organizations";
-import { prisma } from "./prisma";
+import { db } from "./db";
 import { createAccount, createBranch, createPerson, createStaff, fund, hasDatabase, uid } from "./testing/fixtures";
 
 const signer = { isSigner: true, isController: false, ownershipPercent: null };
@@ -129,7 +129,7 @@ describe.skipIf(!hasDatabase)("organizations", () => {
     };
     const address = { line1: "5 Oak Street", line2: "", city: "Madison", state: "WI", postalCode: "53703" };
     const created = await createMember(person, address);
-    const addresses = await prisma.address.findMany({ where: { personId: created.id } });
+    const addresses = await db.orm.public.Address.where({ personId: created.id }).all();
     expect(addresses).toMatchObject([{ kind: "RESIDENTIAL", isPrimary: true, line2: null }]);
     await expect(createMember({ ...person, lastName: person.lastName.toUpperCase() }, address)).rejects.toThrow(
       /already a member/,
@@ -141,14 +141,16 @@ describe.skipIf(!hasDatabase)("organizations", () => {
     await expect(openOrganizationAccount(organization.id, opening())).rejects.toThrow(
       /At least one signer.*controlling person.*determination letter/,
     );
-    expect(await prisma.bankAccount.count({ where: { organizationId: organization.id } })).toBe(0);
+    expect(
+      await db.orm.public.BankAccount.where({ organizationId: organization.id }).aggregate((a) => ({ n: a.count() })),
+    ).toEqual({ n: 0 });
   });
 
   it("opens an account its signers can use, and keeps signers in step", async () => {
     const { organization, owner, partner } = await readyLlc();
     const accountId = (await openOrganizationAccount(organization.id, opening()))!;
     const owners = async () =>
-      (await prisma.accountOwner.findMany({ where: { accountId }, orderBy: { personId: "asc" } })).map(
+      (await db.orm.public.AccountOwner.where({ accountId }).orderBy((o) => o.personId.asc()).all()).map(
         (row) => `${row.personId}:${row.role}`,
       );
     expect(await owners()).toEqual([`${owner.id}:SIGNER`, `${partner.id}:SIGNER`].sort());
@@ -262,7 +264,7 @@ describe.skipIf(!hasDatabase)("organizations", () => {
       isController: false,
       ownershipPercent: 30,
     });
-    const request = await prisma.paymentRequest.findUniqueOrThrow({ where: { id: held.requestId } });
+    const request = await db.orm.public.PaymentRequest.firstOrThrow({ id: held.requestId });
     expect(request.status).toBe("CANCELLED");
   });
 

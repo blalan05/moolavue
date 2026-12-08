@@ -10,11 +10,9 @@ import {
   normalizeAnswer,
   readPin,
 } from "../domain/verification";
-import type { Prisma } from "../generated/prisma/client";
 import { auth } from "./auth";
-import { prisma } from "./prisma";
+import { db, lockKey, type Db, type Tx } from "./db";
 
-type Tx = Prisma.TransactionClient;
 type StaffRole = "TELLER" | "BRANCH_MANAGER" | "BANK_ADMIN";
 
 const IDENTITY_METHODS = ["PIN", "QUESTION", "PHOTO_ID"] as const;
@@ -33,38 +31,40 @@ function safe(message: string) {
 
 // Misses count from the last PIN or question success, or the last unlock. A
 // photo ID check verifies the caller but does not clear the count.
-async function missCount(db: Tx | typeof prisma, personId: string) {
-  const reset = await db.verificationEvent.findFirst({
-    where: { personId, success: true, method: { in: ["PIN", "QUESTION", "UNLOCK"] } },
-    orderBy: { createdAt: "desc" },
-    select: { createdAt: true },
-  });
-  return db.verificationEvent.count({
-    where: {
-      personId,
-      success: false,
-      method: { in: ["PIN", "QUESTION"] },
-      ...(reset ? { createdAt: { gt: reset.createdAt } } : {}),
-    },
-  });
+async function missCount(q: Db | Tx, personId: string) {
+  const reset = await q.orm.public.VerificationEvent.where({ personId, success: true })
+    .where((e) => e.method.in(["PIN", "QUESTION", "UNLOCK"]))
+    .orderBy((e) => e.createdAt.desc())
+    .select("createdAt")
+    .first();
+  const misses = q.orm.public.VerificationEvent.where({ personId, success: false }).where((e) =>
+    e.method.in(["PIN", "QUESTION"]),
+  );
+  const { count } = await (reset ? misses.where((e) => e.createdAt.gt(reset.createdAt)) : misses).aggregate((a) => ({
+    count: a.count(),
+  }));
+  return count;
 }
 
 export async function verificationStatus(personId: string, staffUserId: string, now = new Date()) {
   const since = new Date(now.getTime() - VERIFY_WINDOW_MINUTES * 60_000);
   const [person, answers, latest, misses, recent] = await Promise.all([
-    prisma.person.findUnique({ where: { id: personId }, select: { verificationPinHash: true } }),
-    prisma.securityAnswer.findMany({ where: { personId }, select: { questionId: true }, orderBy: { questionId: "asc" } }),
-    prisma.verificationEvent.findFirst({
-      where: { personId, staffUserId, success: true, method: { in: [...IDENTITY_METHODS] }, createdAt: { gte: since } },
-      orderBy: { createdAt: "desc" },
-    }),
-    missCount(prisma, personId),
-    prisma.verificationEvent.findMany({
-      where: { personId },
-      orderBy: { createdAt: "desc" },
-      take: 8,
-      include: { staffUser: { select: { name: true } } },
-    }),
+    db.orm.public.Person.where({ id: personId }).select("verificationPinHash").first(),
+    db.orm.public.SecurityAnswer.where({ personId })
+      .orderBy((a) => a.questionId.asc())
+      .select("questionId")
+      .all(),
+    db.orm.public.VerificationEvent.where({ personId, staffUserId, success: true })
+      .where((e) => e.method.in([...IDENTITY_METHODS]))
+      .where((e) => e.createdAt.gte(since))
+      .orderBy((e) => e.createdAt.desc())
+      .first(),
+    missCount(db, personId),
+    db.orm.public.VerificationEvent.where({ personId })
+      .orderBy((e) => e.createdAt.desc())
+      .limit(8)
+      .include("staffUser", (user) => user.select("name"))
+      .all(),
   ]);
   return {
     hasPin: !!person?.verificationPinHash,
@@ -91,11 +91,11 @@ async function attempt(
   detail: string | null,
   check: (tx: Tx) => Promise<boolean>,
 ) {
-  const result = await prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${personId}), 3)`;
+  const result = await db.transaction(async (tx) => {
+    await lockKey(tx, personId, 3);
     if ((await missCount(tx, personId)) >= MAX_MISSES) return { locked: true, success: false, left: 0 };
     const success = await check(tx);
-    await tx.verificationEvent.create({ data: { personId, staffUserId, method, success, detail } });
+    await tx.orm.public.VerificationEvent.create({ personId, staffUserId, method, success, detail });
     const left = success ? MAX_MISSES : MAX_MISSES - (await missCount(tx, personId));
     return { locked: left <= 0, success, left };
   });
@@ -108,7 +108,7 @@ async function attempt(
 
 export async function verifyByPin(personId: string, staffUserId: string, pin: string) {
   await attempt(personId, staffUserId, "PIN", null, async (tx) => {
-    const person = await tx.person.findUnique({ where: { id: personId }, select: { verificationPinHash: true } });
+    const person = await tx.orm.public.Person.where({ id: personId }).select("verificationPinHash").first();
     if (!person?.verificationPinHash) throw safe("This member has not set a PIN.");
     return secretMatches(pin.trim(), person.verificationPinHash);
   });
@@ -116,9 +116,7 @@ export async function verifyByPin(personId: string, staffUserId: string, pin: st
 
 export async function verifyByQuestion(personId: string, staffUserId: string, questionId: string, answer: string) {
   await attempt(personId, staffUserId, "QUESTION", questionId, async (tx) => {
-    const stored = await tx.securityAnswer.findUnique({
-      where: { personId_questionId: { personId, questionId } },
-    });
+    const stored = await tx.orm.public.SecurityAnswer.where({ personId, questionId }).first();
     if (!stored) throw safe("This member has not answered that question.");
     return secretMatches(normalizeAnswer(answer), stored.answerHash);
   });
@@ -133,24 +131,20 @@ export async function verifyByPhotoId(
   if (!kind) throw safe("Choose the kind of photo ID.");
   if (!/^[A-Za-z0-9]{4}$/.test(input.last4)) throw safe("Enter the last four characters of the ID number.");
   if (!input.matches) throw safe("Confirm the photo, name, and date of birth match the member.");
-  const person = await prisma.person.findUnique({ where: { id: personId }, select: { id: true } });
+  const person = await db.orm.public.Person.where({ id: personId }).select("id").first();
   if (!person) throw safe("No member with that id.");
-  await prisma.verificationEvent.create({
-    data: {
-      personId,
-      staffUserId,
-      method: "PHOTO_ID",
-      success: true,
-      detail: `${kind.label} ending ${input.last4.toUpperCase()}`,
-    },
+  await db.orm.public.VerificationEvent.create({
+    personId,
+    staffUserId,
+    method: "PHOTO_ID",
+    success: true,
+    detail: `${kind.label} ending ${input.last4.toUpperCase()}`,
   });
 }
 
 export async function unlockVerification(personId: string, staffUserId: string, role: StaffRole) {
   if (role === "TELLER") throw safe("A branch manager or the president unlocks verification.");
-  await prisma.verificationEvent.create({
-    data: { personId, staffUserId, method: "UNLOCK", success: true, detail: null },
-  });
+  await db.orm.public.VerificationEvent.create({ personId, staffUserId, method: "UNLOCK", success: true, detail: null });
 }
 
 export async function setPin(personId: string, pinInput: string) {
@@ -160,7 +154,7 @@ export async function setPin(personId: string, pinInput: string) {
   } catch (error) {
     throw markSafeError(error as Error);
   }
-  await prisma.person.update({ where: { id: personId }, data: { verificationPinHash: await hashSecret(pin) } });
+  await db.orm.public.Person.where({ id: personId }).update({ verificationPinHash: await hashSecret(pin) });
 }
 
 export async function setSecurityAnswers(personId: string, answers: { questionId: string; answer: string }[]) {
@@ -176,17 +170,14 @@ export async function setSecurityAnswers(personId: string, answers: { questionId
   const hashed = await Promise.all(
     filled.map(async (item) => ({ questionId: item.questionId, answerHash: await hashSecret(normalizeAnswer(item.answer)) })),
   );
-  await prisma.$transaction([
-    prisma.securityAnswer.deleteMany({ where: { personId } }),
-    prisma.securityAnswer.createMany({ data: hashed.map((item) => ({ personId, ...item })) }),
-  ]);
+  await db.transaction(async (tx) => {
+    await tx.orm.public.SecurityAnswer.where({ personId }).deleteAndCount();
+    await tx.orm.public.SecurityAnswer.createAndCount(hashed.map((item) => ({ personId, ...item })));
+  });
 }
 
 export async function checkLoginPassword(userId: string, password: string) {
-  const credential = await prisma.account.findFirst({
-    where: { userId, providerId: "credential" },
-    select: { password: true },
-  });
+  const credential = await db.orm.public.Account.where({ userId, providerId: "credential" }).select("password").first();
   if (!credential?.password || !(await secretMatches(password, credential.password))) {
     throw safe("Your current password is not right.");
   }

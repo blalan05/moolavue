@@ -7,24 +7,15 @@ import {
   foldEntries,
   type Leg,
 } from "../domain/ledger";
-import type { Prisma } from "../generated/prisma/client";
-import { prisma } from "./prisma";
+import { db, isUnique, lockKey, type Db, type Tx } from "./db";
 
-type Db = Pick<typeof prisma, "ledgerEntry" | "bankAccount" | "bucket">;
-
-async function foldedBalance(db: Db, accountId: string) {
-  const entries = await db.ledgerEntry.findMany({
-    where: { accountId },
-    select: { bucketId: true, side: true, amountCents: true },
-  });
+async function foldedBalance(q: Db | Tx, accountId: string) {
+  const entries = await q.orm.public.LedgerEntry.where({ accountId }).select("bucketId", "side", "amountCents").all();
   return foldEntries(entries);
 }
 
-async function bucketBalance(db: Db, bucketId: string) {
-  const entries = await db.ledgerEntry.findMany({
-    where: { bucketId },
-    select: { side: true, amountCents: true },
-  });
+async function bucketBalance(q: Db | Tx, bucketId: string) {
+  const entries = await q.orm.public.LedgerEntry.where({ bucketId }).select("side", "amountCents").all();
   return entries.reduce(
     (sum, entry) => sum + (entry.side === "CREDIT" ? entry.amountCents : -entry.amountCents),
     0n,
@@ -33,10 +24,9 @@ async function bucketBalance(db: Db, bucketId: string) {
 
 export async function balancesFor(accountIds: string[]) {
   if (accountIds.length === 0) return new Map<string, { balance: bigint; available: bigint }>();
-  const entries = await prisma.ledgerEntry.findMany({
-    where: { accountId: { in: accountIds } },
-    select: { accountId: true, bucketId: true, side: true, amountCents: true },
-  });
+  const entries = await db.orm.public.LedgerEntry.where((e) => e.accountId.in(accountIds))
+    .select("accountId", "bucketId", "side", "amountCents")
+    .all();
   const grouped = new Map<string, typeof entries>();
   for (const entry of entries) {
     if (!entry.accountId) continue;
@@ -63,24 +53,18 @@ export type PostInput = {
 
 export async function postTransaction(input: PostInput) {
   assertBalanced(input.legs);
-  const existing = await prisma.transaction.findUnique({
-    where: { idempotencyKey: input.idempotencyKey },
-  });
+  const existing = await db.orm.public.Transaction.where({ idempotencyKey: input.idempotencyKey }).first();
   if (existing) return existing;
 
   try {
-    return await prisma.$transaction(async (tx) => {
-      const replay = await tx.transaction.findUnique({
-        where: { idempotencyKey: input.idempotencyKey },
-      });
+    return await db.transaction(async (tx) => {
+      const replay = await tx.orm.public.Transaction.where({ idempotencyKey: input.idempotencyKey }).first();
       if (replay) return replay;
       return postWithin(tx, input);
     });
   } catch (error) {
     if (isUnique(error)) {
-      const replay = await prisma.transaction.findUnique({
-        where: { idempotencyKey: input.idempotencyKey },
-      });
+      const replay = await db.orm.public.Transaction.where({ idempotencyKey: input.idempotencyKey }).first();
       if (replay) return replay;
     }
     throw error;
@@ -89,17 +73,16 @@ export async function postTransaction(input: PostInput) {
 
 // Posts inside the caller's database transaction, with the same locks and
 // checks as postTransaction. The caller handles idempotency replays.
-export async function postWithin(tx: Prisma.TransactionClient, input: PostInput) {
+export async function postWithin(tx: Tx, input: PostInput) {
   assertBalanced(input.legs);
   const accountIds = [...new Set(input.legs.map((leg) => leg.accountId).filter((id): id is string => !!id))];
   for (const accountId of [...accountIds].sort()) {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${accountId}), 0)`;
+    await lockKey(tx, accountId, 0);
   }
 
-  const accounts = await tx.bankAccount.findMany({
-    where: { id: { in: accountIds } },
-    select: { id: true, status: true, product: true },
-  });
+  const accounts = await tx.orm.public.BankAccount.where((a) => a.id.in(accountIds))
+    .select("id", "status", "product")
+    .all();
   if (accounts.length !== accountIds.length) {
     throw markSafeError(new Error("One of those accounts does not exist."));
   }
@@ -139,31 +122,22 @@ export async function postWithin(tx: Prisma.TransactionClient, input: PostInput)
     }
   }
 
-  return tx.transaction.create({
-    data: {
-      branchId: input.branchId,
-      kind: input.kind,
-      memo: input.memo,
-      idempotencyKey: input.idempotencyKey,
-      createdByUserId: input.createdByUserId,
-      entries: {
-        create: input.legs.map((leg) => ({
-          accountId: leg.accountId,
-          bucketId: leg.bucketId,
-          glCode: leg.glCode,
-          side: leg.side,
-          amountCents: leg.amountCents,
-        })),
-      },
-    },
+  return tx.orm.public.Transaction.create({
+    branchId: input.branchId,
+    kind: input.kind,
+    memo: input.memo,
+    idempotencyKey: input.idempotencyKey,
+    createdByUserId: input.createdByUserId,
+    entries: (entries) => entries.create(input.legs.map(entryOf)),
   });
 }
 
-export function isUnique(error: unknown) {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: string }).code === "P2002"
-  );
+export function entryOf(leg: Leg) {
+  return {
+    accountId: leg.accountId ?? null,
+    bucketId: leg.bucketId ?? null,
+    glCode: leg.glCode ?? null,
+    side: leg.side,
+    amountCents: leg.amountCents,
+  };
 }

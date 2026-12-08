@@ -2,7 +2,7 @@
 
 A practice bank for learning Solid 2, Better Auth, Prisma, and the shape of a small US bank. The people, balances, and tax-id fragments are fake. Nothing here moves real money.
 
-Solid 2 runs the server. Pages call server functions. Better Auth is mounted at `/api/auth/*` because sign-in is an HTTP cookie exchange. Prisma talks to your Postgres database.
+Solid 2 runs the server. Pages call server functions. Better Auth is mounted at `/api/auth/*` because sign-in is an HTTP cookie exchange. Prisma 8 talks to your Postgres database. `prisma/schema.prisma` is the schema; after changing it, run `bun run db:contract` to rebuild `src/prisma/contract.*`, then `bunx prisma migration plan` and `bunx prisma db migrate`.
 
 ## Run it
 
@@ -12,7 +12,7 @@ Solid 2 runs the server. Pages call server functions. Better Auth is mounted at 
 
 ```bash
 bun install
-bunx prisma migrate dev
+bunx prisma db migrate
 bun run db:seed
 bun run dev
 ```

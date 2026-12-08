@@ -1,11 +1,13 @@
 import "dotenv/config";
-import { PrismaPg } from "@prisma/adapter-pg";
+import { prismaAdapter } from "@prisma/orm-better-auth";
+import postgres from "@prisma/orm-postgres/runtime";
+import { contractFromJson } from "@prisma/orm-postgres/static";
 import { betterAuth } from "better-auth";
-import { prismaAdapter } from "better-auth/adapters/prisma";
 
 import { assertBalanced, type Leg } from "../src/domain/ledger";
 import { normalizeAnswer } from "../src/domain/verification";
-import { PrismaClient } from "../src/generated/prisma/client";
+import type { Contract } from "../src/prisma/contract";
+import contractJson from "../src/prisma/contract.json" with { type: "json" };
 
 const PASSWORD = "MoolaVue-learn-1";
 const databaseUrl = process.env.DATABASE_URL;
@@ -16,9 +18,10 @@ if (!databaseUrl || !secret) {
   throw new Error("DATABASE_URL and BETTER_AUTH_SECRET must be set before seeding.");
 }
 
-const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
+const db = postgres({ contract: contractFromJson<Contract>(contractJson), url: databaseUrl });
+const { public: orm } = db.orm;
 const seedAuth = betterAuth({
-  database: prismaAdapter(prisma, { provider: "postgresql" }),
+  database: prismaAdapter(db),
   emailAndPassword: { enabled: true },
   secret,
   baseURL,
@@ -34,11 +37,9 @@ const logins = [
 
 async function seedVerification(personId: string, pin: string, answers: [questionId: string, answer: string][]) {
   const { password } = await seedAuth.$context;
-  await prisma.person.update({ where: { id: personId }, data: { verificationPinHash: await password.hash(pin) } });
+  await orm.Person.where({ id: personId }).update({ verificationPinHash: await password.hash(pin) });
   for (const [questionId, answer] of answers) {
-    await prisma.securityAnswer.create({
-      data: { personId, questionId, answerHash: await password.hash(normalizeAnswer(answer)) },
-    });
+    await orm.SecurityAnswer.create({ personId, questionId, answerHash: await password.hash(normalizeAnswer(answer)) });
   }
 }
 
@@ -59,19 +60,19 @@ const CLUB_DOCUMENTS = [
 ];
 
 async function main() {
-  await prisma.paymentRequest.deleteMany();
-  await prisma.ledgerEntry.deleteMany();
-  await prisma.transaction.deleteMany();
-  await prisma.bucket.deleteMany();
-  await prisma.accountOwner.deleteMany();
-  await prisma.bankAccount.deleteMany();
-  await prisma.organization.deleteMany();
-  await prisma.householdMember.deleteMany();
-  await prisma.household.deleteMany();
-  await prisma.address.deleteMany();
-  await prisma.staffAssignment.deleteMany();
-  await prisma.person.deleteMany();
-  await prisma.user.deleteMany({ where: { email: { in: logins.map((login) => login.email) } } });
+  await orm.PaymentRequest.where((m) => m.id.isNotNull()).deleteAndCount();
+  await orm.LedgerEntry.where((m) => m.id.isNotNull()).deleteAndCount();
+  await orm.Transaction.where((m) => m.id.isNotNull()).deleteAndCount();
+  await orm.Bucket.where((m) => m.id.isNotNull()).deleteAndCount();
+  await orm.AccountOwner.where((m) => m.accountId.isNotNull()).deleteAndCount();
+  await orm.BankAccount.where((m) => m.id.isNotNull()).deleteAndCount();
+  await orm.Organization.where((m) => m.id.isNotNull()).deleteAndCount();
+  await orm.HouseholdMember.where((m) => m.householdId.isNotNull()).deleteAndCount();
+  await orm.Household.where((m) => m.id.isNotNull()).deleteAndCount();
+  await orm.Address.where((m) => m.id.isNotNull()).deleteAndCount();
+  await orm.StaffAssignment.where((m) => m.id.isNotNull()).deleteAndCount();
+  await orm.Person.where((m) => m.id.isNotNull()).deleteAndCount();
+  await orm.User.where((m) => m.email.in(logins.map((login) => login.email))).deleteAndCount();
 
   const users = new Map<string, string>();
   for (const login of logins) {
@@ -81,74 +82,58 @@ async function main() {
     users.set(login.email, result.user.id);
   }
 
-  const bank = await prisma.bank.upsert({
-    where: { routingNumber: "990000016" },
-    update: { name: "MoolaVue Bank" },
-    create: { name: "MoolaVue Bank", routingNumber: "990000016" },
+  const bankRow = { name: "MoolaVue Bank", routingNumber: "990000016" };
+  const bank =
+    (await orm.Bank.where({ routingNumber: bankRow.routingNumber }).update({ name: bankRow.name })) ??
+    (await orm.Bank.create(bankRow));
+  const branch = await upsertBranch({
+    bankId: bank.id,
+    name: "Main Street",
+    code: "1001",
+    phone: "608-555-0142",
+    line1: "100 Main Street",
+    city: "Madison",
+    state: "WI",
+    postalCode: "53703",
   });
-  const branch = await prisma.branch.upsert({
-    where: { code: "1001" },
-    update: { name: "Main Street", bankId: bank.id },
-    create: {
-      bankId: bank.id,
-      name: "Main Street",
-      code: "1001",
-      phone: "608-555-0142",
-      line1: "100 Main Street",
-      city: "Madison",
-      state: "WI",
-      postalCode: "53703",
-    },
-  });
-
-  const monroe = await prisma.branch.upsert({
-    where: { code: "1002" },
-    update: { name: "Monroe Street", bankId: bank.id },
-    create: {
-      bankId: bank.id,
-      name: "Monroe Street",
-      code: "1002",
-      phone: "608-555-0177",
-      line1: "2400 Monroe Street",
-      city: "Madison",
-      state: "WI",
-      postalCode: "53711",
-    },
+  const monroe = await upsertBranch({
+    bankId: bank.id,
+    name: "Monroe Street",
+    code: "1002",
+    phone: "608-555-0177",
+    line1: "2400 Monroe Street",
+    city: "Madison",
+    state: "WI",
+    postalCode: "53711",
   });
 
-  const jordan = await prisma.person.create({
-    data: {
-      userId: users.get("jordan@moolavue.test"),
-      firstName: "Jordan",
-      lastName: "Harper",
-      dateOfBirth: new Date("1984-03-12"),
-      taxIdLast4: "1111",
-      email: "jordan@moolavue.test",
-      phone: "608-555-0101",
-    },
+  const jordan = await orm.Person.create({
+    userId: users.get("jordan@moolavue.test")!,
+    firstName: "Jordan",
+    lastName: "Harper",
+    dateOfBirth: "1984-03-12",
+    taxIdLast4: "1111",
+    email: "jordan@moolavue.test",
+    phone: "608-555-0101",
   });
   await seedVerification(jordan.id, "2468", [
     ["first-pet", "Biscuit"],
     ["birth-city", "Eau Claire"],
   ]);
-  const riley = await prisma.person.create({
-    data: {
-      userId: users.get("riley@moolavue.test"),
-      firstName: "Riley",
-      lastName: "Harper",
-      dateOfBirth: new Date("1986-11-02"),
-      taxIdLast4: "2222",
-      email: "riley@moolavue.test",
-      phone: "608-555-0102",
-    },
+  const riley = await orm.Person.create({
+    userId: users.get("riley@moolavue.test")!,
+    firstName: "Riley",
+    lastName: "Harper",
+    dateOfBirth: "1986-11-02",
+    taxIdLast4: "2222",
+    email: "riley@moolavue.test",
+    phone: "608-555-0102",
   });
-  const sam = await prisma.person.create({
-    data: {
-      firstName: "Sam",
-      lastName: "Harper",
-      dateOfBirth: new Date("2016-06-19"),
-      taxIdLast4: "3333",
-    },
+  const sam = await orm.Person.create({
+    firstName: "Sam",
+    lastName: "Harper",
+    dateOfBirth: "2016-06-19",
+    taxIdLast4: "3333",
   });
 
   const home = {
@@ -157,108 +142,87 @@ async function main() {
     state: "WI",
     postalCode: "53704",
   };
-  await prisma.address.createMany({
-    data: [jordan, riley, sam].map((person) => ({
+  await orm.Address.createAndCount(
+    [jordan, riley, sam].map((person) => ({
       personId: person.id,
       kind: "RESIDENTIAL" as const,
       isPrimary: true,
       ...home,
     })),
+  );
+
+  await orm.Household.create({
+    name: "Harper household",
+    members: (members) =>
+      members.create([
+        { personId: jordan.id, role: "PRIMARY" },
+        { personId: riley.id, role: "SPOUSE" },
+        { personId: sam.id, role: "CHILD" },
+      ]),
   });
 
-  await prisma.household.create({
-    data: {
-      name: "Harper household",
-      members: {
-        create: [
-          { personId: jordan.id, role: "PRIMARY" },
-          { personId: riley.id, role: "SPOUSE" },
-          { personId: sam.id, role: "CHILD" },
-        ],
-      },
-    },
-  });
-
-  await prisma.staffAssignment.create({
-    data: {
-      userId: users.get("avery@moolavue.test")!,
-      branchId: branch.id,
-      role: "TELLER",
-    },
+  await orm.StaffAssignment.create({
+    userId: users.get("avery@moolavue.test")!,
+    branchId: branch.id,
+    role: "TELLER",
   });
   // The president's assignment names a home branch; the role reads every branch.
-  await prisma.staffAssignment.create({
-    data: {
-      userId: users.get("morgan@moolavue.test")!,
-      branchId: branch.id,
-      role: "BANK_ADMIN",
-    },
+  await orm.StaffAssignment.create({
+    userId: users.get("morgan@moolavue.test")!,
+    branchId: branch.id,
+    role: "BANK_ADMIN",
   });
-  await prisma.staffAssignment.create({
-    data: {
-      userId: users.get("casey@moolavue.test")!,
-      branchId: monroe.id,
-      role: "BRANCH_MANAGER",
-    },
+  await orm.StaffAssignment.create({
+    userId: users.get("casey@moolavue.test")!,
+    branchId: monroe.id,
+    role: "BRANCH_MANAGER",
   });
 
-  const checking = await prisma.bankAccount.create({
-    data: {
-      branchId: branch.id,
-      product: "CHECKING",
-      number: "1001-10000001",
-      nickname: "Household checking",
-      owners: {
-        create: [
-          { personId: jordan.id, role: "PRIMARY" },
-          { personId: riley.id, role: "JOINT" },
-        ],
-      },
-    },
+  const checking = await orm.BankAccount.create({
+    branchId: branch.id,
+    product: "CHECKING",
+    number: "1001-10000001",
+    nickname: "Household checking",
+    owners: (owners) =>
+      owners.create([
+        { personId: jordan.id, role: "PRIMARY" },
+        { personId: riley.id, role: "JOINT" },
+      ]),
   });
-  const savings = await prisma.bankAccount.create({
-    data: {
-      branchId: branch.id,
-      product: "SAVINGS",
-      number: "1001-10000002",
-      nickname: "Jordan savings",
-      owners: { create: { personId: jordan.id, role: "PRIMARY" } },
-      buckets: {
-        create: [{ name: "Emergency" }, { name: "Vacation" }],
-      },
-    },
-    include: { buckets: true },
+  const savings = await orm.BankAccount.create({
+    branchId: branch.id,
+    product: "SAVINGS",
+    number: "1001-10000002",
+    nickname: "Jordan savings",
+    owners: (owners) => owners.create([{ personId: jordan.id, role: "PRIMARY" }]),
+    buckets: (buckets) => buckets.create([{ name: "Emergency" }, { name: "Vacation" }]),
   });
-  const custodial = await prisma.bankAccount.create({
-    data: {
-      branchId: branch.id,
-      product: "SAVINGS",
-      number: "1001-10000003",
-      nickname: "Sam savings",
-      owners: {
-        create: [
-          { personId: sam.id, role: "MINOR" },
-          { personId: jordan.id, role: "CUSTODIAN" },
-        ],
-      },
-    },
+  const custodial = await orm.BankAccount.create({
+    branchId: branch.id,
+    product: "SAVINGS",
+    number: "1001-10000003",
+    nickname: "Sam savings",
+    owners: (owners) =>
+      owners.create([
+        { personId: sam.id, role: "MINOR" },
+        { personId: jordan.id, role: "CUSTODIAN" },
+      ]),
   });
 
-  const rileySavings = await prisma.bankAccount.create({
-    data: {
-      branchId: monroe.id,
-      product: "SAVINGS",
-      number: "1002-10000004",
-      nickname: "Riley savings",
-      owners: { create: { personId: riley.id, role: "PRIMARY" } },
-    },
+  const rileySavings = await orm.BankAccount.create({
+    branchId: monroe.id,
+    product: "SAVINGS",
+    number: "1002-10000004",
+    nickname: "Riley savings",
+    owners: (owners) => owners.create([{ personId: riley.id, role: "PRIMARY" }]),
   });
 
   const averyId = users.get("avery@moolavue.test")!;
   const caseyId = users.get("casey@moolavue.test")!;
   const jordanId = users.get("jordan@moolavue.test")!;
-  const emergency = savings.buckets.find((bucket) => bucket.name === "Emergency")!;
-  const vacation = savings.buckets.find((bucket) => bucket.name === "Vacation")!;
+  const savingsBuckets = await orm.Bucket.where({ accountId: savings.id }).all();
+  const emergency = savingsBuckets.find((bucket) => bucket.name === "Emergency")!;
+  const vacation = savingsBuckets.find((bucket) => bucket.name === "Vacation")!;
 
   await post(branch.id, averyId, "OPENING", "seed-open-checking", "Opening deposit", [
     { glCode: "VAULT", side: "DEBIT", amountCents: 245000n },
@@ -306,70 +270,81 @@ async function main() {
 // treasurer. Both have their paperwork done and a second-signer limit.
 async function seedOrganizations(ids: { branchId: string; staffUserId: string; jordanId: string; rileyId: string }) {
   const address = { line1: "410 Atwood Avenue", city: "Madison", state: "WI", postalCode: "53704" };
-  const bakery = await prisma.organization.create({
-    data: {
-      legalName: "Harper Bakery LLC",
-      dbaName: "Lakeland Bakery",
-      entityType: "LLC",
-      einLast4: "4455",
-      formationState: "WI",
-      phone: "608-555-0190",
-      ...address,
-      dualApprovalCents: 500000n,
-      members: {
-        create: [
-          { personId: ids.jordanId, title: "Managing member", isSigner: true, isController: true, ownershipPercent: 60 },
-          { personId: ids.rileyId, title: "Member", isSigner: true, ownershipPercent: 40 },
-        ],
-      },
-      documents: { create: BAKERY_DOCUMENTS.map((kind) => ({ kind, receivedByUserId: ids.staffUserId })) },
-    },
+  const bakery = await orm.Organization.create({
+    legalName: "Harper Bakery LLC",
+    dbaName: "Lakeland Bakery",
+    entityType: "LLC",
+    einLast4: "4455",
+    formationState: "WI",
+    phone: "608-555-0190",
+    ...address,
+    dualApprovalCents: 500000n,
+    members: (members) =>
+      members.create([
+        { personId: ids.jordanId, title: "Managing member", isSigner: true, isController: true, ownershipPercent: 60 },
+        { personId: ids.rileyId, title: "Member", isSigner: true, ownershipPercent: 40 },
+      ]),
+    documents: (documents) =>
+      documents.create(BAKERY_DOCUMENTS.map((kind) => ({ kind, receivedByUserId: ids.staffUserId }))),
   });
-  const club = await prisma.organization.create({
-    data: {
-      legalName: "Eau Claire Youth Soccer Club",
-      entityType: "NONPROFIT_501C3",
-      einLast4: "7788",
-      formationState: "WI",
-      email: "treasurer@ecysc.test",
-      line1: "2 Soccer Park Drive",
-      city: "Eau Claire",
-      state: "WI",
-      postalCode: "54701",
-      dualApprovalCents: 100000n,
-      members: {
-        create: [
-          { personId: ids.rileyId, title: "Treasurer", isSigner: true, isController: true },
-          { personId: ids.jordanId, title: "Board president", isSigner: true },
-        ],
-      },
-      documents: { create: CLUB_DOCUMENTS.map((kind) => ({ kind, receivedByUserId: ids.staffUserId })) },
-    },
+  const club = await orm.Organization.create({
+    legalName: "Eau Claire Youth Soccer Club",
+    entityType: "NONPROFIT_501C3",
+    einLast4: "7788",
+    formationState: "WI",
+    email: "treasurer@ecysc.test",
+    line1: "2 Soccer Park Drive",
+    city: "Eau Claire",
+    state: "WI",
+    postalCode: "54701",
+    dualApprovalCents: 100000n,
+    members: (members) =>
+      members.create([
+        { personId: ids.rileyId, title: "Treasurer", isSigner: true, isController: true },
+        { personId: ids.jordanId, title: "Board president", isSigner: true },
+      ]),
+    documents: (documents) =>
+      documents.create(CLUB_DOCUMENTS.map((kind) => ({ kind, receivedByUserId: ids.staffUserId }))),
   });
 
-  const signers = (organizationId: string) => ({
-    organizationId,
-    owners: {
-      create: [
-        { personId: ids.jordanId, role: "SIGNER" as const },
-        { personId: ids.rileyId, role: "SIGNER" as const },
-      ],
-    },
-  });
   const openings: [string, string, "CHECKING" | "SAVINGS", string, bigint][] = [
     [bakery.id, "1001-20000001", "CHECKING", "Bakery operating", 1250000n],
     [bakery.id, "1001-20000002", "SAVINGS", "Bakery reserve", 2000000n],
     [club.id, "1001-20000003", "CHECKING", "Club checking", 320000n],
   ];
   for (const [organizationId, number, product, nickname, cents] of openings) {
-    const account = await prisma.bankAccount.create({
-      data: { branchId: ids.branchId, product, number, nickname, ...signers(organizationId) },
+    const account = await orm.BankAccount.create({
+      branchId: ids.branchId,
+      product,
+      number,
+      nickname,
+      organizationId,
+      owners: (owners) =>
+        owners.create([
+          { personId: ids.jordanId, role: "SIGNER" },
+          { personId: ids.rileyId, role: "SIGNER" },
+        ]),
     });
     await post(ids.branchId, ids.staffUserId, "OPENING", `seed-open-${number}`, "Opening deposit", [
       { glCode: "VAULT", side: "DEBIT", amountCents: cents },
       { accountId: account.id, side: "CREDIT", amountCents: cents },
     ]);
   }
+}
+
+// `code` is a unique index, not a constraint, so upsert cannot target it.
+async function upsertBranch(row: {
+  bankId: string;
+  name: string;
+  code: string;
+  phone: string;
+  line1: string;
+  city: string;
+  state: string;
+  postalCode: string;
+}) {
+  const updated = await orm.Branch.where({ code: row.code }).update({ name: row.name, bankId: row.bankId });
+  return updated ?? orm.Branch.create(row);
 }
 
 async function post(
@@ -381,30 +356,29 @@ async function post(
   legs: Leg[],
 ) {
   assertBalanced(legs);
-  await prisma.transaction.create({
-    data: {
-      branchId,
-      kind,
-      memo,
-      idempotencyKey,
-      createdByUserId,
-      entries: {
-        create: legs.map((leg) => ({
-          accountId: leg.accountId,
-          bucketId: leg.bucketId,
-          glCode: leg.glCode,
+  await orm.Transaction.create({
+    branchId,
+    kind,
+    memo,
+    idempotencyKey,
+    createdByUserId,
+    entries: (entries) =>
+      entries.create(
+        legs.map((leg) => ({
+          accountId: leg.accountId ?? null,
+          bucketId: leg.bucketId ?? null,
+          glCode: leg.glCode ?? null,
           side: leg.side,
           amountCents: leg.amountCents,
         })),
-      },
-    },
+      ),
   });
 }
 
 main()
-  .then(() => prisma.$disconnect())
+  .then(() => db.close())
   .catch(async (error) => {
     console.error(error);
-    await prisma.$disconnect();
+    await db.close();
     process.exit(1);
   });

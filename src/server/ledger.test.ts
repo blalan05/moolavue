@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { balancesFor, postTransaction } from "./ledger";
-import { prisma } from "./prisma";
+import { db } from "./db";
 import {
   createAccount,
   createBranch,
@@ -99,7 +99,7 @@ describe.skipIf(!hasDatabase)("postTransaction", () => {
     const to = await checking(0n);
     const key = uid();
     await expect(transfer(from.id, to.id, 1_001n, key)).rejects.toThrow(/larger than the money available/);
-    expect(await prisma.transaction.findUnique({ where: { idempotencyKey: key } })).toBeNull();
+    expect(await db.orm.public.Transaction.first({ idempotencyKey: key })).toBeNull();
     expect((await balanceOf(from.id)).balance).toBe(1_000n);
   });
 
@@ -212,7 +212,10 @@ describe.skipIf(!hasDatabase)("postTransaction", () => {
     const key = uid();
     const results = await Promise.all([withdraw(account.id, 1_000n, key), withdraw(account.id, 1_000n, key)]);
     expect(results[0].id).toBe(results[1].id);
-    expect(await prisma.ledgerEntry.count({ where: { transactionId: results[0].id } })).toBe(2);
+    const { entries } = await db.orm.public.LedgerEntry.where({ transactionId: results[0].id }).aggregate((a) => ({
+      entries: a.count(),
+    }));
+    expect(entries).toBe(2);
     expect((await balanceOf(account.id)).balance).toBe(9_000n);
   });
 

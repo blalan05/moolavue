@@ -1,3 +1,4 @@
+import { and } from "@prisma/orm-postgres/orm-client";
 import { markSafeError } from "@solidjs/web";
 import { formAction, query } from "@solidjs/router";
 
@@ -10,7 +11,7 @@ import { applySetCookies, requestEvent } from "../server/http";
 import { balancesFor, postTransaction } from "../server/ledger";
 import { assertSameOwner } from "../server/members";
 import { approvePayment, closePayment, debitOrRequest } from "../server/organizations";
-import { prisma } from "../server/prisma";
+import { db } from "../server/db";
 import { checkLoginPassword, setPin, setSecurityAnswers } from "../server/verification";
 
 export const getHome = query(async () => {
@@ -18,29 +19,26 @@ export const getHome = query(async () => {
   const viewer = await requirePerson();
   const [accounts, membership] = await Promise.all([
     accountsForPerson(viewer.person.id),
-    prisma.householdMember.findFirst({
-      where: { personId: viewer.person.id },
-      include: {
-        household: {
-          include: {
-            members: {
-              include: { person: { select: { id: true, firstName: true, lastName: true } } },
-              orderBy: { role: "asc" },
-            },
-          },
-        },
-      },
-    }),
+    db.orm.public.HouseholdMember.where({ personId: viewer.person.id })
+      .include("household", (household) =>
+        household.include("members", (members) =>
+          members
+            .include("person", (person) => person.select("id", "firstName", "lastName"))
+            .orderBy((m) => m.role.asc()),
+        ),
+      )
+      .first(),
   ]);
   const balances = await balancesFor(accounts.map((account) => account.id));
+  const household = membership?.household ?? null;
   return {
     person: viewer.person,
-    household: membership
+    household: household
       ? {
-          name: membership.household.name,
-          members: membership.household.members.map((member) => ({
-            id: member.person.id,
-            name: `${member.person.firstName} ${member.person.lastName}`,
+          name: household.name,
+          members: household.members.map((member) => ({
+            id: member.person!.id,
+            name: `${member.person!.firstName} ${member.person!.lastName}`,
             role: householdRoleLabel(member.role),
           })),
         }
@@ -58,7 +56,7 @@ export const getHome = query(async () => {
         canMove: owner ? canDebit(owner.role) : false,
         balance: money.balance.toString(),
         available: money.available.toString(),
-        branchName: account.branch.name,
+        branchName: account.branch!.name,
       };
     }),
   };
@@ -73,16 +71,16 @@ export const getAccount = query(async (accountId: string) => {
   const owner = account.owners.find((item) => item.personId === viewer.person.id);
   const balances = await balancesFor(accounts.map((item) => item.id));
   const money = balances.get(account.id) ?? { balance: 0n, available: 0n };
-  const bucketEntries = await prisma.ledgerEntry.findMany({
-    where: { bucketId: { in: account.buckets.map((bucket) => bucket.id) } },
-    select: { bucketId: true, side: true, amountCents: true },
-  });
-  const entries = await prisma.ledgerEntry.findMany({
-    where: { accountId: account.id },
-    include: { transaction: true },
-    orderBy: { transaction: { postedAt: "desc" } },
-    take: 20,
-  });
+  const bucketEntries = await db.orm.public.LedgerEntry.where((e) =>
+    e.bucketId.in(account.buckets.map((bucket) => bucket.id)),
+  )
+    .select("bucketId", "side", "amountCents")
+    .all();
+  const entries = await db.orm.public.LedgerEntry.where({ accountId: account.id })
+    .include("transaction")
+    .orderBy((e) => e.transaction.postedAt.desc())
+    .limit(20)
+    .all();
   return {
     id: account.id,
     number: account.number,
@@ -94,10 +92,10 @@ export const getAccount = query(async (accountId: string) => {
     canMove: owner ? canDebit(owner.role) : false,
     balance: money.balance.toString(),
     available: money.available.toString(),
-    branchName: account.branch.name,
+    branchName: account.branch!.name,
     owners: account.owners.map((item) => ({
-      id: item.person.id,
-      name: `${item.person.firstName} ${item.person.lastName}`,
+      id: item.person!.id,
+      name: `${item.person!.firstName} ${item.person!.lastName}`,
       role: roleLabel(item.role),
     })),
     buckets: account.buckets.map((bucket) => {
@@ -111,9 +109,9 @@ export const getAccount = query(async (accountId: string) => {
     }),
     entries: entries.map((entry) => ({
       id: entry.id,
-      when: formatStamp(entry.transaction.postedAt),
-      kind: txKindLabel(entry.transaction.kind),
-      memo: entry.transaction.memo,
+      when: formatStamp(entry.transaction!.postedAt),
+      kind: txKindLabel(entry.transaction!.kind),
+      memo: entry.transaction!.memo,
       direction: entry.side === "CREDIT" ? "in" : "out",
       amount: entry.amountCents.toString(),
     })),
@@ -133,10 +131,9 @@ export const getAccount = query(async (accountId: string) => {
 export const getProfile = query(async () => {
   "use server";
   const viewer = await requirePerson();
-  const person = await prisma.person.findUniqueOrThrow({
-    where: { id: viewer.person.id },
-    include: { addresses: { orderBy: { kind: "asc" } } },
-  });
+  const person = await db.orm.public.Person.include("addresses", (addresses) =>
+    addresses.orderBy((a) => a.kind.asc()),
+  ).firstOrThrow({ id: viewer.person.id });
   const mailing = person.addresses.find((address) => address.kind === "MAILING");
   return {
     name: `${person.firstName} ${person.lastName}`,
@@ -167,12 +164,11 @@ export const getSecurity = query(async () => {
   "use server";
   const viewer = await requirePerson();
   const [person, answers] = await Promise.all([
-    prisma.person.findUniqueOrThrow({ where: { id: viewer.person.id }, select: { verificationPinHash: true } }),
-    prisma.securityAnswer.findMany({
-      where: { personId: viewer.person.id },
-      select: { questionId: true },
-      orderBy: { questionId: "asc" },
-    }),
+    db.orm.public.Person.select("verificationPinHash").firstOrThrow({ id: viewer.person.id }),
+    db.orm.public.SecurityAnswer.where({ personId: viewer.person.id })
+      .select("questionId")
+      .orderBy((a) => a.questionId.asc())
+      .all(),
   ]);
   return { hasPin: !!person.verificationPinHash, questionIds: answers.map((answer) => answer.questionId) };
 }, "security");
@@ -226,23 +222,20 @@ export const updateMailingAddress = formAction(async (form: FormData) => {
   "use server";
   const viewer = await requirePerson();
   const address = readMailingAddress(form);
-  const existing = await prisma.address.findFirst({
-    where: { personId: viewer.person.id, kind: "MAILING" },
-  });
+  const existing = await db.orm.public.Address.where({ personId: viewer.person.id, kind: "MAILING" }).first();
   if (existing) {
-    await prisma.address.update({
-      where: { id: existing.id },
-      data: { ...address, line2: address.line2 || null, isPrimary: false },
+    await db.orm.public.Address.where({ id: existing.id }).update({
+      ...address,
+      line2: address.line2 || null,
+      isPrimary: false,
     });
   } else {
-    await prisma.address.create({
-      data: {
-        personId: viewer.person.id,
-        kind: "MAILING",
-        ...address,
-        line2: address.line2 || null,
-        isPrimary: false,
-      },
+    await db.orm.public.Address.create({
+      personId: viewer.person.id,
+      kind: "MAILING",
+      ...address,
+      line2: address.line2 || null,
+      isPrimary: false,
     });
   }
 });
@@ -255,13 +248,14 @@ export const transferFunds = formAction(async (fromAccountId: string, form: Form
     throw markSafeError(new Error("Choose a different account to receive the transfer."));
   }
   await assertCanDebit(viewer.person.id, fromAccountId);
-  const destination = await prisma.accountOwner.findUnique({
-    where: { accountId_personId: { accountId: toAccountId, personId: viewer.person.id } },
-  });
+  const destination = await db.orm.public.AccountOwner.where({
+    accountId: toAccountId,
+    personId: viewer.person.id,
+  }).first();
   if (!destination) {
     throw markSafeError(new Error("You can only transfer to an account you can see."));
   }
-  const source = await prisma.bankAccount.findUnique({ where: { id: fromAccountId } });
+  const source = await db.orm.public.BankAccount.first({ id: fromAccountId });
   if (!source) throw markSafeError(new Error("That account is not on your profile."));
   await assertSameOwner(fromAccountId, toAccountId);
   const amountCents = readAmount(form.get("amount"));
@@ -288,31 +282,30 @@ export const transferFunds = formAction(async (fromAccountId: string, form: Form
 export const getApprovals = query(async () => {
   "use server";
   const viewer = await requirePerson();
-  const requests = await prisma.paymentRequest.findMany({
-    where: {
-      status: "PENDING",
-      organization: { members: { some: { personId: viewer.person.id, isSigner: true } } },
-    },
-    include: {
-      organization: { select: { legalName: true } },
-      fromAccount: { select: { number: true, nickname: true, product: true } },
-      toAccount: { select: { number: true, nickname: true, product: true } },
-      requestedBy: { select: { firstName: true, lastName: true } },
-    },
-    orderBy: { createdAt: "asc" },
-  });
+  const requests = await db.orm.public.PaymentRequest.where({ status: "PENDING" })
+    .where((r) =>
+      r.organization.some((o) =>
+        o.members.some((m) => and(m.personId.eq(viewer.person.id), m.isSigner.eq(true))),
+      ),
+    )
+    .include("organization", (organization) => organization.select("legalName"))
+    .include("fromAccount", (account) => account.select("number", "nickname", "product"))
+    .include("toAccount", (account) => account.select("number", "nickname", "product"))
+    .include("requestedBy", (person) => person.select("firstName", "lastName"))
+    .orderBy((r) => r.createdAt.asc())
+    .all();
   const label = (account: { number: string; nickname: string | null; product: "CHECKING" | "SAVINGS" }) =>
     `${account.nickname ?? productLabel(account.product)} · ${account.number}`;
   return requests.map((request) => ({
     id: request.id,
-    organization: request.organization.legalName,
+    organization: request.organization!.legalName,
     kind: request.kind === "WITHDRAWAL" ? "Cash withdrawal" : "Transfer",
     atCounter: request.kind === "WITHDRAWAL",
-    from: label(request.fromAccount),
+    from: label(request.fromAccount!),
     to: request.toAccount ? label(request.toAccount) : null,
     amount: request.amountCents.toString(),
     memo: request.memo,
-    requestedBy: `${request.requestedBy.firstName} ${request.requestedBy.lastName}`,
+    requestedBy: `${request.requestedBy!.firstName} ${request.requestedBy!.lastName}`,
     mine: request.requestedById === viewer.person.id,
     when: formatStamp(request.createdAt),
   }));
@@ -337,7 +330,7 @@ export const moveBucket = formAction(async (accountId: string, form: FormData) =
   "use server";
   const viewer = await requirePerson();
   await assertCanDebit(viewer.person.id, accountId);
-  const account = await prisma.bankAccount.findUnique({ where: { id: accountId } });
+  const account = await db.orm.public.BankAccount.first({ id: accountId });
   if (!account || account.product !== "SAVINGS") {
     throw markSafeError(new Error("Buckets belong on savings accounts."));
   }
@@ -347,7 +340,7 @@ export const moveBucket = formAction(async (accountId: string, form: FormData) =
     throw markSafeError(new Error("Choose two different places to move money."));
   }
   const amount = readAmount(form.get("amount"));
-  const buckets = await prisma.bucket.findMany({ where: { accountId } });
+  const buckets = await db.orm.public.Bucket.where({ accountId }).all();
   const known = new Set(buckets.map((bucket) => bucket.id));
   for (const id of [fromBucketId, toBucketId]) {
     if (id !== "available" && !known.has(id)) {

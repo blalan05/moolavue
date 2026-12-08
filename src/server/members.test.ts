@@ -19,7 +19,7 @@ import {
   transactionsCsv,
   transferBetween,
 } from "./members";
-import { prisma } from "./prisma";
+import { db } from "./db";
 import {
   PASSWORD,
   createAccount,
@@ -54,8 +54,13 @@ describe.skipIf(!hasDatabase)("member actions", () => {
     const branch = await createBranch();
     branchId = branch.id;
     const staff = await createStaff(branchId);
-    staffId = (await prisma.user.findUniqueOrThrow({ where: { email: staff.email } })).id;
+    staffId = (await db.orm.public.User.firstOrThrow({ email: staff.email })).id;
   });
+
+  const sessionCount = async (userId: string) =>
+    (await db.orm.public.Session.where({ userId }).aggregate((a) => ({ n: a.count() }))).n;
+  const peopleNamed = async (lastName: string) =>
+    (await db.orm.public.Person.where({ lastName }).aggregate((a) => ({ n: a.count() }))).n;
 
   const opening = (amountCents = 5_000n) => ({
     branchId,
@@ -71,7 +76,9 @@ describe.skipIf(!hasDatabase)("member actions", () => {
     const member = await createPerson();
     const input = opening(7_500n);
     await Promise.all([openAccountFor(member.id, input), openAccountFor(member.id, input)]);
-    const accounts = await prisma.bankAccount.findMany({ where: { owners: { some: { personId: member.id } } } });
+    const accounts = await db.orm.public.BankAccount.where((a) =>
+      a.owners.some((o) => o.personId.eq(member.id)),
+    ).all();
     expect(accounts).toHaveLength(1);
     const balances = await balancesFor([accounts[0]!.id]);
     expect(balances.get(accounts[0]!.id)).toEqual({ balance: 7_500n, available: 7_500n });
@@ -79,8 +86,9 @@ describe.skipIf(!hasDatabase)("member actions", () => {
 
   it("opens a child account with the member as custodian and adds the child to the household", async () => {
     const parent = await createPerson();
-    const household = await prisma.household.create({
-      data: { name: `Household ${uid()}`, members: { create: { personId: parent.id, role: "PRIMARY" } } },
+    const household = await db.orm.public.Household.create({
+      name: `Household ${uid()}`,
+      members: (members) => members.create([{ personId: parent.id, role: "PRIMARY" }]),
     });
     const accountId = await openChildAccount(
       parent.id,
@@ -88,18 +96,13 @@ describe.skipIf(!hasDatabase)("member actions", () => {
       { ...opening(2_000n), product: "SAVINGS" },
       TODAY,
     );
-    const owners = await prisma.accountOwner.findMany({
-      where: { accountId: accountId! },
-      include: { person: true },
-    });
+    const owners = await db.orm.public.AccountOwner.where({ accountId: accountId! }).include("person").all();
     expect(owners.map((owner) => [owner.person.firstName, owner.role]).sort()).toEqual([
       ["Kid", "MINOR"],
       ["Test", "CUSTODIAN"],
     ]);
     const kid = owners.find((owner) => owner.role === "MINOR")!.personId;
-    const membership = await prisma.householdMember.findUnique({
-      where: { householdId_personId: { householdId: household.id, personId: kid } },
-    });
+    const membership = await db.orm.public.HouseholdMember.where({ householdId: household.id, personId: kid }).first();
     expect(membership?.role).toBe("CHILD");
   });
 
@@ -107,7 +110,7 @@ describe.skipIf(!hasDatabase)("member actions", () => {
     const parent = await createPerson();
     const adult = newPerson({ dateOfBirth: new Date("2008-11-30") });
     await expect(openChildAccount(parent.id, adult, opening(), TODAY)).rejects.toThrow(/under 18/);
-    expect(await prisma.person.count({ where: { lastName: adult.lastName } })).toBe(0);
+    expect(await peopleNamed(adult.lastName)).toBe(0);
   });
 
   it("adds an existing person as a joint owner once", async () => {
@@ -118,9 +121,7 @@ describe.skipIf(!hasDatabase)("member actions", () => {
     await expect(addCoOwner(member.id, account.id, "JOINT", { personId: partner.id })).rejects.toThrow(
       /already owns/,
     );
-    const owner = await prisma.accountOwner.findUnique({
-      where: { accountId_personId: { accountId: account.id, personId: partner.id } },
-    });
+    const owner = await db.orm.public.AccountOwner.where({ accountId: account.id, personId: partner.id }).first();
     expect(owner?.role).toBe("JOINT");
   });
 
@@ -130,7 +131,7 @@ describe.skipIf(!hasDatabase)("member actions", () => {
     const partner = newPerson();
     await addCoOwner(member.id, account.id, "JOINT", { newPerson: partner });
     await addCoOwner(member.id, account.id, "JOINT", { newPerson: partner });
-    expect(await prisma.person.count({ where: { lastName: partner.lastName } })).toBe(1);
+    expect(await peopleNamed(partner.lastName)).toBe(1);
   });
 
   it("only acts on the member's own accounts", async () => {
@@ -190,10 +191,10 @@ describe.skipIf(!hasDatabase)("member actions", () => {
     const signIn = () =>
       auth.api.signInEmail({ body: { email: login.email, password: PASSWORD }, asResponse: true });
     expect((await signIn()).ok).toBe(true);
-    expect(await prisma.session.count({ where: { userId: login.userId } })).toBeGreaterThan(0);
+    expect(await sessionCount(login.userId)).toBeGreaterThan(0);
 
     await setLoginEnabled(member.id, false, staffId);
-    expect(await prisma.session.count({ where: { userId: login.userId } })).toBe(0);
+    expect(await sessionCount(login.userId)).toBe(0);
     const refused = await signIn();
     expect(refused.status).toBe(403);
     expect(await refused.text()).toContain(LOGIN_DISABLED_MESSAGE);
@@ -218,7 +219,7 @@ describe.skipIf(!hasDatabase)("member actions", () => {
 
     const temporary = await resetMemberPassword(member.id, staffId);
     expect(temporary).toMatch(/^[A-Za-z2-9]{4}-[A-Za-z2-9]{4}-[A-Za-z2-9]{4}$/);
-    expect(await prisma.session.count({ where: { userId: login.userId } })).toBe(0);
+    expect(await sessionCount(login.userId)).toBe(0);
     expect((await signIn(PASSWORD)).ok).toBe(false);
     expect((await signIn(temporary)).ok).toBe(true);
     await expect(resetMemberPassword(member.id, login.userId)).rejects.toThrow(/your own password/);
@@ -237,12 +238,12 @@ describe.skipIf(!hasDatabase)("member actions", () => {
 
     await setHouseholdRole(member.id, household.id, spouse.id, "PRIMARY");
     await removeHouseholdMember(member.id, household.id, member.id);
-    const left = await prisma.householdMember.findMany({ where: { householdId: household.id } });
+    const left = await db.orm.public.HouseholdMember.where({ householdId: household.id }).all();
     expect(left.map((row) => [row.personId, row.role])).toEqual([[spouse.id, "PRIMARY"]]);
 
     await expect(removeHouseholdMember(member.id, household.id, spouse.id)).rejects.toThrow(/this member's households/);
     await removeHouseholdMember(spouse.id, household.id, spouse.id);
-    expect(await prisma.household.findUnique({ where: { id: household.id } })).toBeNull();
+    expect(await db.orm.public.Household.first({ id: household.id })).toBeNull();
   });
 
   it("transfers between the member's accounts but not out of a minor's", async () => {

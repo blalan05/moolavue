@@ -10,13 +10,10 @@ import {
   type OrganizationType,
   type OrgMemberFacts,
 } from "../domain/organizations";
-import type { Prisma } from "../generated/prisma/client";
+import { db, likeText, lockKey, type Tx } from "./db";
 import { balancesFor, postTransaction, postWithin, type PostInput } from "./ledger";
 import { openWithDeposit, type Opening } from "./openings";
-import { prisma } from "./prisma";
 import { csvForAccounts } from "./statements";
-
-type Tx = Prisma.TransactionClient;
 
 export type NewOrganization = {
   legalName: string;
@@ -38,54 +35,58 @@ function refuse(message: string): never {
 }
 
 async function lockOrganization(tx: Tx, organizationId: string) {
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${organizationId}), 5)`;
-  const organization = await tx.organization.findUnique({ where: { id: organizationId } });
+  await lockKey(tx, organizationId, 5);
+  const organization = await tx.orm.public.Organization.first({ id: organizationId });
   if (!organization) refuse("No organization with that id.");
   return organization;
 }
 
 export async function createOrganization(input: NewOrganization) {
-  const same = await prisma.organization.findFirst({
-    where: { legalName: { equals: input.legalName, mode: "insensitive" }, einLast4: input.einLast4 },
-    select: { id: true },
-  });
+  const same = await db.orm.public.Organization.where((o) => o.legalName.ilike(likeText(input.legalName)))
+    .where((o) => (input.einLast4 === null ? o.einLast4.isNull() : o.einLast4.eq(input.einLast4)))
+    .select("id")
+    .first();
   if (same) refuse("An organization with that legal name and EIN is already on file. Search for it instead.");
-  return prisma.organization.create({ data: input });
+  return db.orm.public.Organization.create(input);
 }
 
 export async function setDualApproval(organizationId: string, limitCents: bigint | null) {
   if (limitCents !== null && limitCents <= 0n) refuse("Set a limit above $0, or turn second signers off.");
-  await prisma.organization.update({ where: { id: organizationId }, data: { dualApprovalCents: limitCents } });
+  await db.orm.public.Organization.where({ id: organizationId }).update({ dualApprovalCents: limitCents });
 }
 
 // Signers of an organization appear as SIGNER owners on every one of its
 // accounts, which is what lets them see and move its money.
 async function syncSigners(tx: Tx, organizationId: string) {
-  const [signers, accounts] = await Promise.all([
-    tx.organizationMember.findMany({ where: { organizationId, isSigner: true }, select: { personId: true } }),
-    tx.bankAccount.findMany({ where: { organizationId }, select: { id: true } }),
-  ]);
+  const signers = await tx.orm.public.OrganizationMember.where({ organizationId, isSigner: true })
+    .select("personId")
+    .all();
+  const accounts = await tx.orm.public.BankAccount.where({ organizationId }).select("id").all();
   const accountIds = accounts.map((account) => account.id);
   if (accountIds.length === 0) return;
   const signerIds = signers.map((signer) => signer.personId);
-  await tx.accountOwner.deleteMany({
-    where: { accountId: { in: accountIds }, role: "SIGNER", personId: { notIn: signerIds } },
-  });
-  await tx.accountOwner.createMany({
-    data: accountIds.flatMap((accountId) => signerIds.map((personId) => ({ accountId, personId, role: "SIGNER" as const }))),
-    skipDuplicates: true,
-  });
-  await tx.paymentRequest.updateMany({
-    where: { organizationId, status: "PENDING", requestedById: { notIn: signerIds } },
-    data: { status: "CANCELLED", decidedAt: new Date() },
-  });
+  await tx.orm.public.AccountOwner.where((o) => o.accountId.in(accountIds))
+    .where({ role: "SIGNER" })
+    .where((o) => o.personId.notIn(signerIds))
+    .deleteAndCount();
+  const rows = accountIds.flatMap((accountId) =>
+    signerIds.map((personId) => ({ accountId, personId, role: "SIGNER" as const })),
+  );
+  if (rows.length > 0) {
+    await tx.orm.public.AccountOwner.createAndCount(rows, { onConflict: "skip", conflictOn: ["accountId", "personId"] });
+  }
+  await tx.orm.public.PaymentRequest.where({ organizationId, status: "PENDING" })
+    .where((r) => r.requestedById.notIn(signerIds))
+    .updateAndCount({ status: "CANCELLED", decidedAt: new Date() });
 }
 
 // An organization that holds accounts keeps someone who can act for it.
 async function assertStillStaffed(tx: Tx, organizationId: string, type: OrganizationType) {
-  const live = await tx.bankAccount.count({ where: { organizationId, status: { not: "CLOSED" } } });
+  const { live } = await tx.orm.public.BankAccount.where({ organizationId })
+    .where((a) => a.status.neq("CLOSED"))
+    .aggregate((a) => ({ live: a.count() }));
   if (live === 0) return;
-  const members = await tx.organizationMember.findMany({ where: { organizationId } });
+  const members = await tx.orm.public.OrganizationMember.where({ organizationId }).all();
   if (!members.some((member) => member.isSigner)) {
     refuse("This organization has open accounts, so it needs at least one signer.");
   }
@@ -99,13 +100,13 @@ export async function setOrganizationMember(
   personId: string,
   facts: OrgMemberFacts & { title: string | null },
 ) {
-  await prisma.$transaction(async (tx) => {
+  await db.transaction(async (tx) => {
     const organization = await lockOrganization(tx, organizationId);
-    const person = await tx.person.findUnique({ where: { id: personId }, select: { id: true } });
+    const person = await tx.orm.public.Person.where({ id: personId }).select("id").first();
     if (!person) refuse("Choose a person from the search results.");
-    const others = await tx.organizationMember.findMany({
-      where: { organizationId, personId: { not: personId } },
-    });
+    const others = await tx.orm.public.OrganizationMember.where({ organizationId })
+      .where((m) => m.personId.neq(personId))
+      .all();
     const problem = memberProblem(organization.entityType, facts, others);
     if (problem) refuse(problem);
     const data = {
@@ -114,8 +115,7 @@ export async function setOrganizationMember(
       isController: facts.isController,
       ownershipPercent: facts.ownershipPercent,
     };
-    await tx.organizationMember.upsert({
-      where: { organizationId_personId: { organizationId, personId } },
+    await tx.orm.public.OrganizationMember.upsert({
       create: { organizationId, personId, ...data },
       update: data,
     });
@@ -125,9 +125,9 @@ export async function setOrganizationMember(
 }
 
 export async function removeOrganizationMember(organizationId: string, personId: string) {
-  await prisma.$transaction(async (tx) => {
+  await db.transaction(async (tx) => {
     const organization = await lockOrganization(tx, organizationId);
-    await tx.organizationMember.deleteMany({ where: { organizationId, personId } });
+    await tx.orm.public.OrganizationMember.where({ organizationId, personId }).deleteAndCount();
     await assertStillStaffed(tx, organizationId, organization.entityType);
     await syncSigners(tx, organizationId);
   });
@@ -141,21 +141,19 @@ export async function setDocumentReceived(
 ) {
   if (!isDocumentKind(kind)) refuse("That is not on the checklist.");
   if (received) {
-    await prisma.organizationDocument.upsert({
-      where: { organizationId_kind: { organizationId, kind } },
-      create: { organizationId, kind, receivedByUserId },
-      update: {},
+    await db.orm.public.OrganizationDocument.createAndCount([{ organizationId, kind, receivedByUserId }], {
+      onConflict: "skip",
+      conflictOn: ["organizationId", "kind"],
     });
   } else {
-    await prisma.organizationDocument.deleteMany({ where: { organizationId, kind } });
+    await db.orm.public.OrganizationDocument.where({ organizationId, kind }).deleteAndCount();
   }
 }
 
 export async function openingStatus(organizationId: string) {
-  const organization = await prisma.organization.findUnique({
-    where: { id: organizationId },
-    include: { members: true, documents: { select: { kind: true } } },
-  });
+  const organization = await db.orm.public.Organization.include("members")
+    .include("documents", (documents) => documents.select("kind"))
+    .first({ id: organizationId });
   if (!organization) refuse("No organization with that id.");
   return missingForOpening({ ...organization, documents: organization.documents.map((doc) => doc.kind) });
 }
@@ -165,28 +163,21 @@ export async function openOrganizationAccount(organizationId: string, opening: O
   if (missing.length > 0) refuse(`Before opening an account, add: ${missing.join("; ")}.`);
   return openWithDeposit({ ...opening, organizationId }, async (tx) => {
     await lockOrganization(tx, organizationId);
-    const signers = await tx.organizationMember.findMany({
-      where: { organizationId, isSigner: true },
-      select: { personId: true },
-    });
+    const signers = await tx.orm.public.OrganizationMember.where({ organizationId, isSigner: true })
+      .select("personId")
+      .all();
     return signers.map((signer) => [signer.personId, "SIGNER"]);
   });
 }
 
 export async function requireOrganizationAccount(organizationId: string, accountId: string) {
-  const account = accountId
-    ? await prisma.bankAccount.findFirst({ where: { id: accountId, organizationId } })
-    : null;
+  const account = accountId ? await db.orm.public.BankAccount.where({ id: accountId, organizationId }).first() : null;
   if (!account) refuse("Choose one of this organization's accounts.");
   return account;
 }
 
 export async function requireOrganizationSigner(organizationId: string, personId: string) {
-  const member = personId
-    ? await prisma.organizationMember.findUnique({
-        where: { organizationId_personId: { organizationId, personId } },
-      })
-    : null;
+  const member = personId ? await db.orm.public.OrganizationMember.where({ organizationId, personId }).first() : null;
   if (!member?.isSigner) refuse("Choose one of this organization's signers.");
   return member;
 }
@@ -212,12 +203,11 @@ export async function depositTo(
 export async function setOrganizationAccountFrozen(organizationId: string, accountId: string, frozen: boolean) {
   const account = await requireOrganizationAccount(organizationId, accountId);
   if (account.status === "CLOSED") refuse("That account is closed.");
-  await prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${accountId}), 0)`;
-    await tx.bankAccount.updateMany({
-      where: { id: accountId, status: { in: ["OPEN", "FROZEN"] } },
-      data: { status: frozen ? "FROZEN" : "OPEN" },
-    });
+  await db.transaction(async (tx) => {
+    await lockKey(tx, accountId, 0);
+    await tx.orm.public.BankAccount.where({ id: accountId })
+      .where((a) => a.status.in(["OPEN", "FROZEN"]))
+      .updateAndCount({ status: frozen ? "FROZEN" : "OPEN" });
   });
 }
 
@@ -241,17 +231,18 @@ export async function debitOrRequest(input: {
   toAccountId?: string;
   amountCents: bigint;
 }): Promise<DebitOutcome> {
-  const account = await prisma.bankAccount.findUnique({
-    where: { id: input.fromAccountId },
-    include: { organization: { select: { id: true, dualApprovalCents: true } } },
-  });
+  const account = await db.orm.public.BankAccount.include("organization", (organization) =>
+    organization.select("id", "dualApprovalCents"),
+  ).first({ id: input.fromAccountId });
   const limit = account?.organization?.dualApprovalCents ?? null;
   if (!account?.organization || limit === null || input.amountCents <= limit) {
     await postTransaction(input.post);
     return { status: "posted" };
   }
 
-  const replay = await prisma.paymentRequest.findUnique({ where: { idempotencyKey: input.post.idempotencyKey } });
+  const pendingFor = (idempotencyKey: string) =>
+    db.orm.public.PaymentRequest.where({ idempotencyKey }).select("id").first();
+  const replay = await pendingFor(input.post.idempotencyKey);
   if (replay) return { status: "pending", requestId: replay.id };
   if (account.status !== "OPEN") refuse("That account is not open.");
   const money = (await balancesFor([account.id])).get(account.id);
@@ -259,33 +250,29 @@ export async function debitOrRequest(input: {
     refuse("That amount is larger than the money available. Funds in buckets stay set aside.");
   }
   try {
-    const request = await prisma.paymentRequest.create({
-      data: {
-        organizationId: account.organization.id,
-        kind: input.kind,
-        fromAccountId: input.fromAccountId,
-        toAccountId: input.toAccountId ?? null,
-        amountCents: input.amountCents,
-        memo: input.post.memo,
-        requestedById: input.requestedById,
-        enteredByUserId: input.post.createdByUserId,
-        idempotencyKey: input.post.idempotencyKey,
-      },
+    const request = await db.orm.public.PaymentRequest.create({
+      organizationId: account.organization.id,
+      kind: input.kind,
+      fromAccountId: input.fromAccountId,
+      toAccountId: input.toAccountId ?? null,
+      amountCents: input.amountCents,
+      memo: input.post.memo,
+      requestedById: input.requestedById,
+      enteredByUserId: input.post.createdByUserId,
+      idempotencyKey: input.post.idempotencyKey,
     });
     return { status: "pending", requestId: request.id };
   } catch (error) {
-    const again = await prisma.paymentRequest.findUnique({ where: { idempotencyKey: input.post.idempotencyKey } });
+    const again = await pendingFor(input.post.idempotencyKey);
     if (again) return { status: "pending", requestId: again.id };
     throw error;
   }
 }
 
 async function lockPendingRequest(tx: Tx, requestId: string) {
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${requestId}), 4)`;
-  const request = await tx.paymentRequest.findUnique({
-    where: { id: requestId },
-    include: { fromAccount: { select: { branchId: true } } },
-  });
+  await lockKey(tx, requestId, 4);
+  const request = await tx.orm.public.PaymentRequest.include("fromAccount", (account) => account.select("branchId"))
+    .first({ id: requestId });
   if (!request) refuse("No payment request with that id.");
   if (request.status !== "PENDING") {
     refuse(`That request is no longer waiting. It was ${paymentStatusLabel(request.status).toLowerCase()}.`);
@@ -294,9 +281,7 @@ async function lockPendingRequest(tx: Tx, requestId: string) {
 }
 
 async function assertSigner(tx: Tx, organizationId: string, personId: string) {
-  const member = await tx.organizationMember.findUnique({
-    where: { organizationId_personId: { organizationId, personId } },
-  });
+  const member = await tx.orm.public.OrganizationMember.where({ organizationId, personId }).first();
   if (!member?.isSigner) refuse("Only a signer for this organization can do that.");
 }
 
@@ -310,7 +295,7 @@ export async function approvePayment(
   decidedByUserId: string,
   channel: "counter" | "online",
 ) {
-  return prisma.$transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     const request = await lockPendingRequest(tx, requestId);
     if (request.requestedById === approverId) {
       refuse("The person who asked cannot also approve. A second signer has to.");
@@ -330,40 +315,36 @@ export async function approvePayment(
             { accountId: request.toAccountId!, side: "CREDIT", amountCents: request.amountCents },
           ];
     const posted = await postWithin(tx, {
-      branchId: request.fromAccount.branchId,
+      branchId: request.fromAccount!.branchId,
       kind: request.kind,
       memo: request.memo,
       idempotencyKey: `approval-${request.id}`,
       createdByUserId: decidedByUserId,
       legs,
     });
-    return tx.paymentRequest.update({
-      where: { id: request.id },
-      data: {
-        status: "APPROVED",
-        decidedById: approverId,
-        decidedByUserId,
-        decidedAt: new Date(),
-        transactionId: posted.id,
-      },
+    const approved = await tx.orm.public.PaymentRequest.where({ id: request.id }).update({
+      status: "APPROVED",
+      decidedById: approverId,
+      decidedByUserId,
+      decidedAt: new Date(),
+      transactionId: posted.id,
     });
+    return approved!;
   });
 }
 
 /** Another signer declines, or the person who asked cancels. */
 export async function closePayment(requestId: string, personId: string, decidedByUserId: string) {
-  return prisma.$transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     const request = await lockPendingRequest(tx, requestId);
     const own = request.requestedById === personId;
     if (!own) await assertSigner(tx, request.organizationId, personId);
-    return tx.paymentRequest.update({
-      where: { id: request.id },
-      data: {
-        status: own ? "CANCELLED" : "DECLINED",
-        decidedById: personId,
-        decidedByUserId,
-        decidedAt: new Date(),
-      },
+    const closed = await tx.orm.public.PaymentRequest.where({ id: request.id }).update({
+      status: own ? "CANCELLED" : "DECLINED",
+      decidedById: personId,
+      decidedByUserId,
+      decidedAt: new Date(),
     });
+    return closed!;
   });
 }

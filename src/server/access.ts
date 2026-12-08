@@ -1,10 +1,11 @@
 import "server-only";
+import { and } from "@prisma/orm-postgres/orm-client";
 import { markSafeError } from "@solidjs/web";
 
 import { canViewReports } from "../domain/labels";
 import { auth } from "./auth";
+import { db } from "./db";
 import { requestEvent } from "./http";
-import { prisma } from "./prisma";
 
 export type Viewer = {
   userId: string;
@@ -27,14 +28,10 @@ export async function loadViewer(): Promise<Viewer | null> {
   });
   if (!session) return null;
   const [person, staff] = await Promise.all([
-    prisma.person.findUnique({
-      where: { userId: session.user.id },
-      select: { id: true, firstName: true, lastName: true },
-    }),
-    prisma.staffAssignment.findUnique({
-      where: { userId: session.user.id },
-      include: { branch: { select: { id: true, name: true } } },
-    }),
+    db.orm.public.Person.where({ userId: session.user.id }).select("id", "firstName", "lastName").first(),
+    db.orm.public.StaffAssignment.where({ userId: session.user.id })
+      .include("branch", (branch) => branch.select("id", "name"))
+      .first(),
   ]);
   return {
     userId: session.user.id,
@@ -42,7 +39,7 @@ export async function loadViewer(): Promise<Viewer | null> {
     name: session.user.name,
     person,
     staff: staff
-      ? { role: staff.role, branchId: staff.branchId, branchName: staff.branch.name }
+      ? { role: staff.role, branchId: staff.branchId, branchName: staff.branch!.name }
       : null,
   };
 }
@@ -74,16 +71,17 @@ export function reportScopeFor(staff: Viewer["staff"]) {
 }
 
 export async function accountsForPerson(personId: string) {
-  return prisma.bankAccount.findMany({
-    where: { owners: { some: { personId, role: { in: [...viewRoles] } } } },
-    include: {
-      branch: { select: { name: true, code: true } },
-      owners: { include: { person: { select: { id: true, firstName: true, lastName: true } } } },
-      buckets: { orderBy: { name: "asc" } },
-      organization: { select: { id: true, legalName: true } },
-    },
-    orderBy: { openedAt: "asc" },
-  });
+  return db.orm.public.BankAccount.where((a) =>
+    a.owners.some((o) => and(o.personId.eq(personId), o.role.in([...viewRoles]))),
+  )
+    .include("branch", (branch) => branch.select("name", "code"))
+    .include("owners", (owners) =>
+      owners.include("person", (person) => person.select("id", "firstName", "lastName")),
+    )
+    .include("buckets", (buckets) => buckets.orderBy((b) => b.name.asc()))
+    .include("organization", (organization) => organization.select("id", "legalName"))
+    .orderBy((a) => a.openedAt.asc())
+    .all();
 }
 
 export function canDebit(role: string) {
@@ -91,9 +89,7 @@ export function canDebit(role: string) {
 }
 
 export async function assertCanDebit(personId: string, accountId: string) {
-  const owner = await prisma.accountOwner.findUnique({
-    where: { accountId_personId: { accountId, personId } },
-  });
+  const owner = await db.orm.public.AccountOwner.where({ accountId, personId }).first();
   if (!owner || !canDebit(owner.role)) {
     throw markSafeError(new Error("You cannot move money from that account."));
   }

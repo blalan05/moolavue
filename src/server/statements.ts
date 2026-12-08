@@ -2,7 +2,7 @@ import "server-only";
 import { markSafeError } from "@solidjs/web";
 
 import { productLabel, txKindLabel } from "../domain/labels";
-import { prisma } from "./prisma";
+import { db } from "./db";
 
 const POSTED = new Intl.DateTimeFormat("en-CA", {
   year: "numeric",
@@ -30,30 +30,26 @@ function csvField(value: string, text = false) {
 // One posting per transaction and account, oldest first, with the account's
 // balance after it. Legs of one transaction on the same account are summed.
 export async function postingsFor(accountIds: string[]) {
-  const entries = await prisma.ledgerEntry.findMany({
-    where: { accountId: { in: accountIds } },
-    select: {
-      accountId: true,
-      side: true,
-      amountCents: true,
-      transaction: { select: { id: true, postedAt: true, kind: true, memo: true } },
-    },
-    orderBy: [{ transaction: { postedAt: "asc" } }, { transactionId: "asc" }, { accountId: "asc" }],
-  });
+  const entries = await db.orm.public.LedgerEntry.where((e) => e.accountId.in(accountIds))
+    .select("accountId", "side", "amountCents")
+    .include("transaction", (transaction) => transaction.select("id", "postedAt", "kind", "memo"))
+    .orderBy([(e) => e.transaction.postedAt.asc(), (e) => e.transactionId.asc(), (e) => e.accountId.asc()])
+    .all();
   const postings: {
     key: string;
     accountId: string;
     amount: bigint;
     balance: bigint;
-    tx: (typeof entries)[number]["transaction"];
+    tx: NonNullable<(typeof entries)[number]["transaction"]>;
   }[] = [];
   for (const entry of entries) {
     const accountId = entry.accountId!;
-    const key = `${entry.transaction.id}:${accountId}`;
+    const tx = entry.transaction!;
+    const key = `${tx.id}:${accountId}`;
     const signed = entry.side === "CREDIT" ? entry.amountCents : -entry.amountCents;
     const last = postings.at(-1);
     if (last?.key === key) last.amount += signed;
-    else postings.push({ key, accountId, amount: signed, balance: 0n, tx: entry.transaction });
+    else postings.push({ key, accountId, amount: signed, balance: 0n, tx });
   }
   const running = new Map<string, bigint>();
   for (const posting of postings) {

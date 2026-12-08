@@ -1,14 +1,14 @@
+import { prismaAdapter } from "@prisma/orm-better-auth";
 import { betterAuth } from "better-auth";
-import { prismaAdapter } from "better-auth/adapters/prisma";
 import { APIError } from "better-auth/api";
 import { env } from "virtual:solid-env/server";
 
-import { prisma } from "./prisma";
+import { db } from "./db";
 
 export const LOGIN_DISABLED_MESSAGE = "This online login is turned off. Call your branch to turn it back on.";
 
 export const auth = betterAuth({
-  database: prismaAdapter(prisma, { provider: "postgresql" }),
+  database: prismaAdapter(db),
   emailAndPassword: {
     enabled: true,
     // Logins are created by the seed (and, later, by staff). The public
@@ -19,10 +19,9 @@ export const auth = betterAuth({
     session: {
       create: {
         before: async (session) => {
-          const person = await prisma.person.findUnique({
-            where: { userId: session.userId },
-            select: { loginDisabledAt: true },
-          });
+          const person = await db.orm.public.Person.where({ userId: session.userId })
+            .select("loginDisabledAt")
+            .first();
           if (person?.loginDisabledAt) throw new APIError("FORBIDDEN", { message: LOGIN_DISABLED_MESSAGE });
         },
       },

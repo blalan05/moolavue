@@ -1,5 +1,5 @@
 // Runs in each server-test worker before any test module loads, so the
-// Prisma client in src/server/prisma.ts connects to the test database.
+// Prisma client in src/server/db.ts connects to the test database.
 // Without one, point at an address that cannot resolve: a suite that forgot
 // `describe.skipIf(!hasDatabase)` fails instead of reaching the dev data.
 import { inject } from "vitest";

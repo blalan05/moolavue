@@ -5,6 +5,7 @@
 // CI is set, where that is a failure.
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import "dotenv/config";
 import pg from "pg";
 import type { TestProject } from "vitest/node";
@@ -44,13 +45,14 @@ export default async function setup(project: TestProject) {
     await client.end();
   }
 
-  const prismaCli = createRequire(import.meta.url).resolve("prisma/build/index.js");
-  const migrate = spawnSync(process.execPath, [prismaCli, "migrate", "deploy"], {
-    env: { ...process.env, DATABASE_URL: testUrl },
-    encoding: "utf8",
-  });
+  const prismaCli = join(dirname(createRequire(import.meta.url).resolve("prisma/package.json")), "dist/prisma.js");
+  const migrate = spawnSync(
+    process.execPath,
+    [prismaCli, "db", "migrate", "--db", testUrl, "--no-advance-ref", "--yes"],
+    { env: { ...process.env, DATABASE_URL: testUrl }, encoding: "utf8" },
+  );
   if (migrate.status !== 0) {
-    throw new Error(`prisma migrate deploy failed for ${name}:\n${migrate.stdout}\n${migrate.stderr}`);
+    throw new Error(`prisma db migrate failed for ${name}:\n${migrate.stdout}\n${migrate.stderr}`);
   }
 
   const db = new pg.Client({ connectionString: testUrl });
